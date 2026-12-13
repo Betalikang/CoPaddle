@@ -18,12 +18,18 @@ export async function GET(request: Request, { params }: Params) {
   if (!auth.ok) return auth.response;
 
   // 分页是可选的：不带 page/pageSize 时返回全量（花名册页面自行分页）
-  const paging = parsePagination(new URL(request.url).searchParams);
+  const url = new URL(request.url);
+  const paging = parsePagination(url.searchParams);
   if (paging === 'invalid') {
     return NextResponse.json({ error: '分页参数无效' }, { status: 400 });
   }
 
-  const enrollments = await listEnrollments(courseId, paging ?? undefined);
+  // status：默认只列在册成员；'dropped' / 'all' 用来查看与恢复已退课的人
+  const statusParam = url.searchParams.get('status');
+  const status =
+    statusParam === 'dropped' || statusParam === 'all' ? statusParam : 'active';
+
+  const enrollments = await listEnrollments(courseId, paging ?? undefined, status);
   return NextResponse.json({ enrollments });
 }
 

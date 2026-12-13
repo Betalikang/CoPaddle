@@ -159,7 +159,9 @@ function SidebarLink({
     >
       {active && (
         <span
-          className="absolute inset-y-1 left-0 w-0.5 rounded-full bg-brand"
+          // inset-y-1.5：竖线与 py-1.5 的文本行对齐（inset-y-1 会上下多出 2px，
+          // 看起来像贴上去的标签而不是行内标记）
+          className="absolute inset-y-1.5 left-0 w-0.5 rounded-full bg-brand"
           aria-hidden
         />
       )}

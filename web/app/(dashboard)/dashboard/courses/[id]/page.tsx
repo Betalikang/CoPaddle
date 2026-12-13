@@ -18,18 +18,13 @@ import { QueryError } from '@/components/query-state';
 import { swrFetcher } from '@/lib/api/client';
 import type { CourseReadiness } from '@/lib/services/readiness';
 import { courseNavGroups } from '@/lib/course-nav';
+import { COURSE_STATUS_LABEL as STATUS_LABEL } from '@/lib/labels';
 
 const ROLE_LABEL: Record<string, string> = {
   teacher: '教师',
   assistant: '助教',
   captain: '队长',
   member: '队员'
-};
-
-const STATUS_LABEL: Record<string, string> = {
-  draft: '草稿',
-  active: '进行中',
-  archived: '已归档'
 };
 
 type CourseDetail = {
@@ -129,11 +124,22 @@ export default function CourseDetailPage({ params }: { params: Promise<{ id: str
           <Callout tone="warn" title="这门课程已归档，现在是只读的">
             名单、分组、任务、成绩都还能查看和导出，但改设置、重新分组、改任务状态、发布互评等写操作会被服务端拒绝。
             需要继续上课就先把课程改回「进行中」。
+            {/* 说完了「去改」，就把改的地方给出来：入口在「分组策略」页顶部的课程状态里 */}
+            {isTeacherSide && (
+              <Link
+                href={`/dashboard/courses/${id}/settings`}
+                className="mt-2 inline-flex items-center gap-1 font-medium underline underline-offset-4"
+              >
+                去「分组策略」里改回进行中
+                <ArrowRight className="size-3.5" aria-hidden />
+              </Link>
+            )}
           </Callout>
         </div>
       )}
 
       {isTeacherSide && <ReadinessPanel courseId={id} basePath={`/dashboard/courses/${id}`} />}
+      {isTeacherSide && <PlanOverviewPanel courseId={id} />}
 
       <div className="mt-4 grid gap-4 lg:grid-cols-[1.4fr_1fr]">
         <Panel title="下一步" bodyClassName="p-0">
@@ -449,4 +455,129 @@ function fmt(value: unknown): string {
   if (value === null || value === undefined || value === '') return '—';
   const n = Number(value);
   return Number.isFinite(n) ? (Number.isInteger(n) ? String(n) : n.toFixed(2)) : String(value);
+}
+
+/**
+ * 教师端「全班计划状态总览」（H3）：每组一行——有没有任务计划、任务推进到哪、
+ * 契约发没发。此前要看这些只能一组一组点进任务页。
+ * 数据来自只读的 /api/courses/[id]/plan-overview（一次聚合，不跑任何计算）。
+ */
+type PlanOverviewRow = {
+  id: number;
+  name: string;
+  hasPlan: boolean;
+  planValidated: boolean;
+  contractPublished: boolean;
+  taskTotal: number;
+  taskOpen: number;
+  taskDone: number;
+};
+
+function PlanOverviewPanel({ courseId }: { courseId: string }) {
+  const { data, error, isLoading, mutate } = useSWR<{ groups: PlanOverviewRow[] }>(
+    `/api/courses/${courseId}/plan-overview`,
+    swrFetcher
+  );
+
+  if (isLoading) {
+    return (
+      <Panel title="全班计划状态">
+        <Skeleton className="h-24" />
+      </Panel>
+    );
+  }
+
+  if (error) {
+    return (
+      <Panel title="全班计划状态">
+        <QueryError
+          error={error}
+          onRetry={() => void mutate()}
+          title="全班计划状态加载失败"
+          hint="这不影响其它页面：每组仍可从左侧进入各自的任务页。"
+          compact
+        />
+      </Panel>
+    );
+  }
+
+  const rows = data?.groups ?? [];
+  if (rows.length === 0) return null;
+
+  const noPlan = rows.filter((r) => !r.hasPlan);
+  const noContract = rows.filter((r) => r.hasPlan && !r.contractPublished);
+
+  return (
+    <div className="mt-4">
+      <Panel
+        title="全班计划状态"
+        hint={`${rows.length} 个小组：任务计划、推进进度与协作契约`}
+        bodyClassName="p-0"
+      >
+        {(noPlan.length > 0 || noContract.length > 0) && (
+          <div className="border-b bg-muted/30 px-4 py-2 text-xs text-muted-foreground">
+            {noPlan.length > 0 &&
+              `${noPlan.length} 个组还没有任务计划（${noPlan.map((g) => g.name).join('、')}）；`}
+            {noContract.length > 0 && `${noContract.length} 个组还没有发布协作契约。`}
+            都要去「任务与依赖」页处理。
+          </div>
+        )}
+        <ul className="divide-y">
+          {rows.map((g) => {
+            const pct = g.taskTotal > 0 ? Math.round((g.taskDone / g.taskTotal) * 100) : 0;
+            return (
+              <li key={g.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5 text-sm">
+                <Link
+                  href={`/dashboard/courses/${courseId}/tasks?group=${g.id}`}
+                  // 375px 触屏热区 ≥24px：组名链接原高只有 20px（text-sm 行高），
+                  // 手机上点不中；py-0.5 撑到 ~28px，视觉位置不变
+                  className="min-w-0 flex-1 truncate py-0.5 font-medium underline-offset-2 hover:underline"
+                >
+                  {g.name}
+                </Link>
+                {g.taskTotal === 0 ? (
+                  <Badge variant="outline">没有任务</Badge>
+                ) : (
+                  <span className="flex items-center gap-2 text-xs text-muted-foreground">
+                    <span className="tabular-nums">
+                      {g.taskOpen} 项进行中 · {g.taskDone}/{g.taskTotal} 完成
+                    </span>
+                    {/* 完成度：进度条颜色随档位变化（健康墨色 / 落后警示色），
+                        且文字百分比同步变红——颜色不是唯一载体。
+                        「0% 但有任务」的组刚建计划，比 33% 卡住的组更需要被看见，
+                        所以阈值取 <33% 而不是 >0：刚开始不算落后，卡住才算。 */}
+                    <span
+                      className={`inline-block h-1.5 w-16 overflow-hidden rounded bg-muted ${
+                        pct < 33 ? 'text-warning' : ''
+                      }`}
+                    >
+                      <span
+                        className={`block h-1.5 rounded ${pct < 33 ? 'bg-warning/70' : 'bg-primary/70'}`}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </span>
+                    <span className={`tabular-nums ${pct < 33 ? 'text-warning' : ''}`}>
+                      {pct}%
+                    </span>
+                  </span>
+                )}
+                {g.taskTotal > 0 &&
+                  (g.planValidated ? (
+                    <Badge variant="secondary">计划已验证</Badge>
+                  ) : (
+                    <Badge variant="outline">计划未验证</Badge>
+                  ))}
+                {g.taskTotal > 0 &&
+                  (g.contractPublished ? (
+                    <Badge variant="secondary">契约已发布</Badge>
+                  ) : (
+                    <Badge variant="outline">契约未发布</Badge>
+                  ))}
+              </li>
+            );
+          })}
+        </ul>
+      </Panel>
+    </div>
+  );
 }

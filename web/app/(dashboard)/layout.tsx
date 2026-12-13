@@ -63,10 +63,15 @@ function UserMenu() {
   return (
     <DropdownMenu open={isMenuOpen} onOpenChange={setIsMenuOpen}>
       <DropdownMenuTrigger>
+        {/* 姓名写在头像旁边（H4）：不点开下拉也能确认「现在登录的是谁」——
+            多人共用一台演示机时这一条经常救命。窄屏只留头像，空间不够。 */}
+        <span className="mr-1 hidden max-w-[10rem] truncate text-sm text-muted-foreground md:inline">
+          {user.name || user.studentNo || user.email}
+        </span>
         <Avatar className="cursor-pointer size-9">
           <AvatarImage alt={user.name || ''} />
           <AvatarFallback>
-            {user.email
+            {(user.name || user.email)
               .split(' ')
               .map((n) => n[0])
               .join('')}

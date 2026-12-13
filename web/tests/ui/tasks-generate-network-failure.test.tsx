@@ -200,9 +200,9 @@ describe('任务页 AI 拆解：网络异常必须可见、可恢复、不丢输
       fireEvent.click(button);
     });
 
-    // res.json() 抛 SyntaxError 被 catch 收住 → 走 !res.ok 的状态码兜底文案
+    // apiSend 把「2xx/非 2xx 的非 JSON 响应」统一成 ApiError，页面按分类给出可见文案
     const alert = await screen.findByRole('alert', {}, { timeout: 5000 });
-    expect(alert.textContent ?? '').toContain('拆解失败（HTTP 504）');
+    expect(alert.textContent ?? '').toContain('AI 拆解未生效');
 
     const after = screen.getByRole('button', { name: /AI 拆解为任务 DAG/ }) as HTMLButtonElement;
     expect(after.disabled).toBe(false);

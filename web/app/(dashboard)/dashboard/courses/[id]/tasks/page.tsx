@@ -16,7 +16,8 @@ import {
   SelectValue
 } from '@/components/ui/select';
 import { QueryError } from '@/components/query-state';
-import { swrFetcher } from '@/lib/api/client';
+import { ConfirmDialog } from '@/components/confirm-dialog';
+import { apiSend, describeApiError, isApiError, swrFetcher } from '@/lib/api/client';
 import {
   OPEN_STATUS,
   STATUS_LABEL,
@@ -30,7 +31,13 @@ import {
 } from './task-shared';
 import TaskContract from './task-contract';
 import TaskListPanel from './task-list';
-import { AssignDialog, DepDialog, ManualTaskDialog } from './task-dialogs';
+import {
+  AssignDialog,
+  DepDialog,
+  EditTaskDialog,
+  ManualTaskDialog,
+  type TaskEditPatch
+} from './task-dialogs';
 
 /**
  * DAG 画布按需加载：reactflow 及其样式（约 100KB+）不再进主 chunk，
@@ -115,8 +122,12 @@ export default function GroupTasksPage({ params }: { params: Promise<{ id: strin
     title?: string;
   } | null>(null);
   const [assigning, setAssigning] = useState<Task | null>(null);
+  const [editing, setEditing] = useState<Task | null>(null);
   const [depTarget, setDepTarget] = useState<Task | null>(null);
   const [highlightId, setHighlightId] = useState<number | null>(null);
+  /** 「重新生成会丢弃旧计划」与「删除任务」的确认：原先 window.confirm，样式与读屏都不受控 */
+  const [regenerateConfirm, setRegenerateConfirm] = useState(false);
+  const [removingTask, setRemovingTask] = useState<Task | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   // 生成中每秒推进一次秒表，结束时清零。用 interval 而不是 setInterval 写在 generate 里，
@@ -133,6 +144,22 @@ export default function GroupTasksPage({ params }: { params: Promise<{ id: strin
   }, [generating]);
 
   const tasks = data?.tasks ?? [];
+
+  // 深链：?group= 指定教师查看的组；?task= 高亮那一条（「我的部分」的卡片就带着 task 参数跳过来）
+  useEffect(() => {
+    const q = new URLSearchParams(window.location.search);
+    const group = Number(q.get('group'));
+    if (q.has('group') && Number.isInteger(group) && group > 0) setPickedGroupId(group);
+    const task = Number(q.get('task'));
+    if (q.has('task') && Number.isInteger(task) && task > 0) setHighlightId(task);
+  }, []);
+
+  // 清单渲染出来之后再滚过去：数据没回来时那一行还不存在
+  useEffect(() => {
+    if (highlightId === null) return;
+    const el = document.getElementById(`task-row-${highlightId}`);
+    el?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+  }, [highlightId, tasks.length]);
   const deps = data?.deps ?? [];
   const assignments = data?.assignments ?? [];
 
@@ -170,22 +197,28 @@ export default function GroupTasksPage({ params }: { params: Promise<{ id: strin
     [assignedByTask, memberMap]
   );
 
-  /** 统一请求：服务端用 {ok:false, reason} 表达业务失败（HTTP 可能是 200），这里一并当作失败。 */
+  /**
+   * 统一请求：apiSend 处理超时与非 2xx（非 2xx 抛 ApiError），
+   * 服务端用 {ok:false, reason} 表达业务失败（HTTP 200），这里一并当作失败。
+   */
   async function call(
     url: string,
-    init?: RequestInit
+    init: { method?: 'POST' | 'PATCH' | 'PUT' | 'DELETE'; body?: unknown } = {}
   ): Promise<{ ok: boolean; body: Record<string, unknown> | null; error: string }> {
     try {
-      const res = await fetch(url, init);
-      const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+      const body = (await apiSend<Record<string, unknown>>(url, init)) ?? null;
       if (body && body.ok === false) {
         return { ok: false, body, error: String(body.reason ?? body.error ?? '操作未生效') };
       }
-      if (!res.ok) {
-        return { ok: false, body, error: String(body?.error ?? `请求失败（HTTP ${res.status}）`) };
-      }
       return { ok: true, body, error: '' };
-    } catch {
+    } catch (err) {
+      if (isApiError(err)) {
+        const body = (err.body ?? null) as Record<string, unknown> | null;
+        if (body && body.ok === false) {
+          return { ok: false, body, error: String(body.reason ?? body.error ?? describeApiError(err)) };
+        }
+        return { ok: false, body, error: describeApiError(err) };
+      }
       return { ok: false, body: null, error: '网络异常，操作未生效，请重试' };
     }
   }
@@ -196,42 +229,30 @@ export default function GroupTasksPage({ params }: { params: Promise<{ id: strin
     setGenError('');
     setNotice(null);
     try {
-      const res = await fetch(`/api/groups/${group.id}/task-plan/generate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      await apiSend(`/api/groups/${group.id}/task-plan/generate`, {
+        // AI 拆解是长任务：网关 504 之前先给自己留足时间
+        timeoutMs: 180_000,
+        body: {
           assignmentText: assignmentText.trim(),
           assignmentTitle: '小组作业',
           confirmRegenerate
-        })
+        }
       });
-      // 409 = 已有计划，需要用户确认后再带 confirmRegenerate 重发
-      if (res.status === 409) {
-        const ok = window.confirm('该小组已有任务计划，重新生成将丢弃旧计划。确定继续？');
-        if (ok) await generate(true);
-        return;
-      }
-      // AI 接口可能返回 504 的 HTML 网关页或空 body，res.json() 会直接抛错，
-      // 所以先容错解析，再按 status 决定文案。
-      const body = (await res.json().catch(() => null)) as
-        | { error?: string; detail?: string }
-        | null;
-      if (!res.ok) {
-        setGenError(
-          body?.error ?? body?.detail ?? `拆解失败（HTTP ${res.status}），请稍后重试`
-        );
-        return;
-      }
       setAssignmentText('');
       setHighlightId(null);
       await mutate();
       await mutateContract();
     } catch (err) {
-      // 网络中断 / 超时 / 响应不是 JSON：以前这里没有 catch，按钮会一直停在「AI 拆解中」，
-      // 也没有任何提示，用户只能刷新页面——而刷新后输入框里的作业要求就没了。
+      // 409 = 已有计划，丢弃旧计划需要用户确认（服务端 body.needConfirm 也是这个语义）
+      if (isApiError(err) && err.status === 409) {
+        setRegenerateConfirm(true);
+        return;
+      }
+      // AI 不可用 / 超时 / 网络中断：以前没有 catch，按钮会一直停在「AI 拆解中」，也没有任何提示，
+      // 用户只能刷新页面——而刷新后输入框里的作业要求就没了。
       // 「手工新增任务」入口确实存在（POST /api/groups/[id]/tasks），所以可以如实指路。
       setGenError(
-        `${err instanceof Error && err.name === 'AbortError' ? 'AI 拆解超时' : '网络异常，AI 拆解未生效'}：作业要求已保留，可以直接重试；也可以先用「手工新增任务」把活拆开。`
+        `${isApiError(err) && err.kind === 'timeout' ? 'AI 拆解超时' : '网络异常，AI 拆解未生效'}：作业要求已保留，可以直接重试；也可以先用「手工新增任务」把活拆开。`
       );
     } finally {
       setGenerating(false);
@@ -246,8 +267,7 @@ export default function GroupTasksPage({ params }: { params: Promise<{ id: strin
     if (!group) return '还没选定小组';
     const r = await call(`/api/groups/${group.id}/tasks`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(input)
+      body: input
     });
     if (!r.ok) return r.error;
     await mutate();
@@ -263,8 +283,7 @@ export default function GroupTasksPage({ params }: { params: Promise<{ id: strin
   async function changeStatus(task: Task, toStatus: string) {
     const r = await call(`/api/tasks/${task.id}/status`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ toStatus })
+      body: { toStatus }
     });
     if (!r.ok) {
       setNotice({
@@ -280,8 +299,7 @@ export default function GroupTasksPage({ params }: { params: Promise<{ id: strin
   async function assign(task: Task, userId: number, raci: string) {
     const r = await call(`/api/tasks/${task.id}/assignees`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId, raci })
+      body: { userId, raci }
     });
     if (!r.ok) {
       setNotice({ tone: 'danger', text: `指派失败：${r.error}` });
@@ -302,7 +320,6 @@ export default function GroupTasksPage({ params }: { params: Promise<{ id: strin
   }
 
   async function removeTask(task: Task) {
-    if (!window.confirm(`删除任务「${task.code} ${task.title}」？依赖它的任务会失去这条依赖边。`)) return;
     const r = await call(`/api/tasks/${task.id}`, { method: 'DELETE' });
     if (!r.ok) {
       setNotice({ tone: 'danger', text: `删除失败：${r.error}` });
@@ -312,11 +329,25 @@ export default function GroupTasksPage({ params }: { params: Promise<{ id: strin
     await mutate();
   }
 
+  /**
+   * 保存任务修改。返回错误文案而不是设置页面级 notice：
+   * 对话框开着的时候，错误要出现在用户正在看的地方。
+   */
+  async function updateTask(task: Task, patch: TaskEditPatch): Promise<string> {
+    const r = await call(`/api/tasks/${task.id}`, {
+      method: 'PATCH',
+      body: patch
+    });
+    if (!r.ok) return r.error;
+    setNotice(null);
+    await mutate();
+    return '';
+  }
+
   async function addDep(task: Task, dependsOnId: number) {
     const r = await call(`/api/tasks/${task.id}/deps`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ dependsOnId })
+      body: { dependsOnId }
     });
     if (!r.ok) {
       // 成环时服务端回传环上任务 id，翻成编号更好读
@@ -664,9 +695,16 @@ export default function GroupTasksPage({ params }: { params: Promise<{ id: strin
             view={view}
             onViewChange={setView}
             onChangeStatus={changeStatus}
+            onRejectMove={(task, reason) =>
+              setNotice({
+                tone: 'danger',
+                text: `${task.code} ${task.title}：${reason}`
+              })
+            }
+            onOpenEdit={setEditing}
             onOpenAssign={setAssigning}
             onOpenDep={setDepTarget}
-            onRemoveTask={(t) => void removeTask(t)}
+            onRemoveTask={setRemovingTask}
             highlightId={highlightId}
           />
         )}
@@ -677,13 +715,26 @@ export default function GroupTasksPage({ params }: { params: Promise<{ id: strin
           error={contractError}
           members={members}
           groupId={group.id}
+          myUserId={myUserId}
+          canPublish={canManage}
           onRetry={() => void mutateContract()}
           onPublished={() => void mutateContract()}
+          onSigned={() => void mutateContract()}
         />
 
         {/* 手工新增任务 */}
         {manualOpen && (
           <ManualTaskDialog onClose={() => setManualOpen(false)} onCreate={createManualTask} />
+        )}
+
+        {/* 编辑任务 */}
+        {editing && (
+          <EditTaskDialog
+            key={editing.id}
+            task={editing}
+            onClose={() => setEditing(null)}
+            onSave={(patch) => updateTask(editing, patch)}
+          />
         )}
 
         {/* 指派对话框 */}
@@ -711,6 +762,38 @@ export default function GroupTasksPage({ params }: { params: Promise<{ id: strin
           />
         )}
       </div>
+
+      {/* 重新生成会连带删掉旧计划与全部指派（服务端 deletePlan 语义）：先说清再继续 */}
+      <ConfirmDialog
+        open={regenerateConfirm}
+        onOpenChange={setRegenerateConfirm}
+        tone="danger"
+        busy={generating}
+        title="重新拆解会丢弃现有任务计划？"
+        description="这个小组已有的任务、指派、状态与依赖会全部删除，按新的作业要求重新拆解。协作契约不受影响。此操作不能撤销。"
+        confirmLabel="重新拆解"
+        onConfirm={() => {
+          setRegenerateConfirm(false);
+          void generate(true);
+        }}
+      />
+
+      {/* 删除任务：连带删指派与依赖边 */}
+      <ConfirmDialog
+        open={removingTask !== null}
+        onOpenChange={(open) => {
+          if (!open) setRemovingTask(null);
+        }}
+        tone="danger"
+        title={`删除任务「${removingTask ? `${removingTask.code} ${removingTask.title}` : ''}」？`}
+        description="任务本身、指派与状态记录会一起删除；依赖它的任务会失去这条依赖边。此操作不能撤销。"
+        confirmLabel="删除任务"
+        onConfirm={() => {
+          const t = removingTask;
+          setRemovingTask(null);
+          if (t) void removeTask(t);
+        }}
+      />
     </PageShell>
   );
 }

@@ -7,6 +7,7 @@ import {
   contractAcceptances,
   contractGlossary,
   contracts,
+  courses,
   groupMembers,
   groups,
   taskAssignments,
@@ -22,7 +23,8 @@ import {
   UpdateTaskInput
 } from '@/lib/validation/tasks';
 import { AlgoServiceError, callAlgo } from '@/lib/algo/client';
-import { groupMemberIds, notify } from './notifications';
+import { statusChangeProblem, type StatusActor } from '@/lib/task-status';
+import { groupCoursePath, groupMemberIds, notify } from './notifications';
 
 /** algo /internal/ai/decompose 的响应（与 algo/app/schemas.py 对齐） */
 type AlgoDecomposeResponse = {
@@ -531,14 +533,27 @@ export async function unassign(assignmentId: number) {
   await db.delete(taskAssignments).where(eq(taskAssignments.id, assignmentId));
 }
 
-/** 状态流转：按状态机校验，每次迁移写 task_status_events（B-10 的第一手信号）。 */
+/**
+ * 状态流转：先按身份校验「这一步你能不能走」，再按状态机校验，
+ * 每次迁移写 task_status_events（B-10 的第一手信号）。
+ *
+ * 身份规则在 lib/task-status.ts，与界面共用一份。此前只有路由按「是不是主责」放行，
+ * 于是主责可以把自己的任务从「审阅中」直接推到「已完成」——界面不画这个按钮，
+ * 但直接调接口就行，审阅环节等于没有。
+ */
 export async function changeTaskStatus(
   taskId: number,
   actorId: number,
-  input: ChangeStatusInput
+  input: ChangeStatusInput,
+  actor: StatusActor
 ) {
   const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
   if (!task) return { ok: false as const, reason: '任务不存在' };
+
+  const problem = statusChangeProblem({ from: task.status, to: input.toStatus, ...actor });
+  if (problem) {
+    return { ok: false as const, forbidden: true as const, reason: problem };
+  }
 
   const allowed = TASK_TRANSITIONS[task.status] ?? [];
   if (!allowed.includes(input.toStatus)) {
@@ -655,25 +670,52 @@ export async function getMyTasks(userId: number) {
   for (const d of depRows) {
     blockedBy.set(d.taskId, [...(blockedBy.get(d.taskId) ?? []), d.dependsOnId]);
   }
-  // 前置任务可能不在我的指派里，单独查状态
+  // 前置任务可能不在我的指派里，单独查；同时带上编号与标题——
+  // 卡片上要能看出「在等谁、等的是什么」，只有一个个数没法去找人。
   const allDepIds = [...new Set(depRows.map((d) => d.dependsOnId))];
-  const depTaskStatus = new Map<number, string>();
+  const depTaskById = new Map<
+    number,
+    { id: number; code: string; title: string; status: string }
+  >();
   if (allDepIds.length) {
     const depTasks = await db
-      .select({ id: tasks.id, status: tasks.status })
+      .select({ id: tasks.id, code: tasks.code, title: tasks.title, status: tasks.status })
       .from(tasks)
       .where(inArray(tasks.id, allDepIds));
-    for (const t of depTasks) depTaskStatus.set(t.id, t.status);
+    for (const t of depTasks) depTaskById.set(t.id, t);
   }
 
+  // 课程与小组：这个列表是跨课程的，卡片上不写课程名就分不清是哪门课的任务
+  const groupIds = [...new Set(rows.map((r) => r.groupId))];
+  const groupRows = groupIds.length
+    ? await db
+        .select({
+          id: groups.id,
+          name: groups.name,
+          courseId: groups.courseId,
+          courseName: courses.name
+        })
+        .from(groups)
+        .innerJoin(courses, eq(courses.id, groups.courseId))
+        .where(inArray(groups.id, groupIds))
+    : [];
+  const groupById = new Map(groupRows.map((g) => [g.id, g]));
+
   return rows.map((r) => {
-    const blockers = (blockedBy.get(r.task.id) ?? []).filter(
-      (depId) => depTaskStatus.get(depId) !== undefined && depTaskStatus.get(depId) !== 'done'
-    );
+    const blockers = (blockedBy.get(r.task.id) ?? []).filter((depId) => {
+      const status = depTaskById.get(depId)?.status;
+      return status !== undefined && status !== 'done';
+    });
+    const group = groupById.get(r.groupId);
     return {
       assignment: r.assignment,
       task: r.task,
-      waitingOn: blockers.length
+      waitingOn: blockers.length,
+      waitingOnTasks: blockers
+        .map((id) => depTaskById.get(id))
+        .filter((t): t is NonNullable<typeof t> => t !== undefined),
+      group: group ? { id: group.id, name: group.name } : null,
+      course: group ? { id: group.courseId, name: group.courseName } : null
     };
   });
 }
@@ -715,13 +757,13 @@ export async function publishContract(groupId: number, publisherId: number) {
     .set({ publishedAt: new Date(), publishedBy: publisherId })
     .where(eq(contracts.id, latest.id))
     .returning();
-  // 通知全体成员确认签署
+  // 通知全体成员确认签署。链接落到本课程的任务页：契约面板与签署按钮在那里
   const members = await groupMemberIds(groupId);
   await notify(members, {
     type: 'contract_published',
     title: '协作契约已发布，请确认',
     body: '术语表与接口约定以新版本为准，请及时签署。',
-    link: `/dashboard/tasks`,
+    link: await groupCoursePath(groupId, '/tasks'),
     groupId,
     priority: 'normal'
   });

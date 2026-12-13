@@ -15,9 +15,11 @@ import {
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle
 } from '@/components/ui/dialog';
+import { Textarea } from '@/components/ui/textarea';
 import {
   RACI_LABEL,
   RACI_ORDER,
@@ -112,6 +114,178 @@ export function ManualTaskDialog({
             onClick={() => void submit()}
           >
             {busy ? '创建中…' : '创建任务'}
+          </Button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** 优先级：与接口的枚举一致（lib/validation/tasks.ts 的 updateTaskSchema）。 */
+export const PRIORITY_LABEL: Record<string, string> = {
+  low: '低',
+  normal: '普通',
+  high: '高',
+  critical: '紧急'
+};
+
+export type TaskEditPatch = {
+  title?: string;
+  description?: string;
+  estHours?: number;
+  dueAt?: string | null;
+  priority?: string;
+};
+
+/** 把接口的 ISO 时间换成 datetime-local 输入框要的本地时间（YYYY-MM-DDTHH:mm）。 */
+export function toDateTimeInputValue(iso: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/**
+ * 编辑任务。PATCH 接口一直都在，此前界面上没有入口：标题写错、截止时间调整
+ * 只能删了重建，而删除会连带删掉指派与状态记录。
+ * 只提交改过的字段（接口对空补丁回 400）；失败时对话框不关，保留已填内容。
+ */
+export function EditTaskDialog({
+  task,
+  onClose,
+  onSave
+}: {
+  task: Task;
+  onClose: () => void;
+  /** 返回错误文案；空串表示已保存 */
+  onSave: (patch: TaskEditPatch) => Promise<string>;
+}) {
+  const [title, setTitle] = useState(task.title);
+  const [description, setDescription] = useState(task.description ?? '');
+  const [estHours, setEstHours] = useState(task.estHours);
+  const [dueAt, setDueAt] = useState(toDateTimeInputValue(task.dueAt));
+  const [priority, setPriority] = useState(task.priority);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const hours = Number(estHours);
+  const hoursInvalid = !Number.isFinite(hours) || hours <= 0 || hours > 200;
+  const titleTrimmed = title.trim();
+  const titleInvalid = titleTrimmed.length === 0 || titleTrimmed.length > 200;
+  const dueInvalid = dueAt !== '' && Number.isNaN(new Date(dueAt).getTime());
+
+  // 与原值不同的字段才进补丁
+  const patch: TaskEditPatch = {};
+  if (titleTrimmed !== task.title) patch.title = titleTrimmed;
+  if (description !== (task.description ?? '')) patch.description = description;
+  if (!hoursInvalid && hours !== Number(task.estHours)) patch.estHours = hours;
+  if (dueAt !== toDateTimeInputValue(task.dueAt)) {
+    patch.dueAt = dueAt === '' ? null : new Date(dueAt).toISOString();
+  }
+  if (priority !== task.priority) patch.priority = priority;
+  const dirty = Object.keys(patch).length > 0;
+
+  async function submit() {
+    if (busy || !dirty || titleInvalid || hoursInvalid || dueInvalid) return;
+    setBusy(true);
+    setError('');
+    const err = await onSave(patch);
+    setBusy(false);
+    if (err) {
+      setError(err);
+      return;
+    }
+    onClose();
+  }
+
+  return (
+    <Dialog open onOpenChange={onClose}>
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>编辑任务 {task.code}</DialogTitle>
+          <DialogDescription>
+            修改立即对全组生效；任务的状态、指派与依赖不受影响。
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-3">
+          <div>
+            <Label htmlFor="edit-task-title" className="text-xs">标题</Label>
+            <Input
+              id="edit-task-title"
+              className="mt-1"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+            />
+            {titleTrimmed.length === 0 && (
+              <p className="mt-1 text-xs text-destructive">标题不能为空</p>
+            )}
+          </div>
+          <div>
+            <Label htmlFor="edit-task-description" className="text-xs">描述</Label>
+            <Textarea
+              id="edit-task-description"
+              className="mt-1 min-h-20"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="这项任务要交付什么、做到什么程度"
+            />
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div>
+              <Label htmlFor="edit-task-hours" className="text-xs">预估工时（小时）</Label>
+              <Input
+                id="edit-task-hours"
+                className="mt-1"
+                inputMode="decimal"
+                value={estHours}
+                onChange={(e) => setEstHours(e.target.value)}
+              />
+              {hoursInvalid && (
+                <p className="mt-1 text-xs text-destructive">工时需为 0–200 之间的正数</p>
+              )}
+            </div>
+            <div>
+              <Label htmlFor="edit-task-due" className="text-xs">截止时间</Label>
+              <Input
+                id="edit-task-due"
+                type="datetime-local"
+                className="mt-1"
+                value={dueAt}
+                onChange={(e) => setDueAt(e.target.value)}
+              />
+              {task.dueAt !== null && dueAt === '' && (
+                <p className="mt-1 text-xs text-muted-foreground">留空保存会清除截止时间</p>
+              )}
+            </div>
+            <div>
+              <Label htmlFor="edit-task-priority" className="text-xs">优先级</Label>
+              <Select value={priority} onValueChange={setPriority}>
+                <SelectTrigger id="edit-task-priority" className="mt-1 w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {Object.entries(PRIORITY_LABEL).map(([value, label]) => (
+                    <SelectItem key={value} value={value}>
+                      {label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+          {error && <p className="text-sm text-destructive" role="alert">{error}</p>}
+        </div>
+        <div className="flex justify-end gap-2">
+          <Button variant="outline" size="sm" onClick={onClose} disabled={busy}>
+            取消
+          </Button>
+          <Button
+            size="sm"
+            disabled={busy || !dirty || titleInvalid || hoursInvalid || dueInvalid}
+            onClick={() => void submit()}
+          >
+            {busy ? '保存中…' : '保存修改'}
           </Button>
         </div>
       </DialogContent>

@@ -41,6 +41,19 @@ export async function getArtifactGroupId(artifactId: number): Promise<number | n
 
 /** 是否是该任务的 lead 主责人。 */
 export async function isTaskLead(taskId: number, userId: number): Promise<boolean> {
+  return hasAssignment(taskId, userId, 'lead');
+}
+
+/** 是否是该任务的审阅人（RACI=reviewer）：可以把「审阅中」的任务确认为「已完成」。 */
+export async function isTaskReviewer(taskId: number, userId: number): Promise<boolean> {
+  return hasAssignment(taskId, userId, 'reviewer');
+}
+
+async function hasAssignment(
+  taskId: number,
+  userId: number,
+  raci: 'lead' | 'reviewer'
+): Promise<boolean> {
   const [row] = await db
     .select({ id: taskAssignments.id })
     .from(taskAssignments)
@@ -48,7 +61,7 @@ export async function isTaskLead(taskId: number, userId: number): Promise<boolea
       and(
         eq(taskAssignments.taskId, taskId),
         eq(taskAssignments.userId, userId),
-        eq(taskAssignments.raci, 'lead')
+        eq(taskAssignments.raci, raci)
       )
     )
     .limit(1);

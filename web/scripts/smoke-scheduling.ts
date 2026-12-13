@@ -67,7 +67,8 @@ async function main() {
   // 指派 + 状态（写 progress_signals）
   await assignTask(tasks[0].id, ids[0], 'lead', ids[0]);
   await assignTask(tasks[1].id, ids[1], 'lead', ids[1]);
-  await changeTaskStatus(tasks[0].id, ids[0], { toStatus: 'doing' });
+  // 两次都是主责在流转自己主责的任务（上面刚把它们指派成 lead）
+  await changeTaskStatus(tasks[0].id, ids[0], { toStatus: 'doing' }, { canManage: false, isLead: true, isReviewer: false });
   check('状态流转 + 信号沉淀', true);
 
   // 健康度
@@ -77,7 +78,7 @@ async function main() {
   check('预警中心可查（数组）', Array.isArray(alerts));
 
   // 构造依赖冲突：tasks[1] 阻塞 → 检测
-  await changeTaskStatus(tasks[1].id, ids[1], { toStatus: 'blocked', note: '等数据' });
+  await changeTaskStatus(tasks[1].id, ids[1], { toStatus: 'blocked', note: '等数据' }, { canManage: false, isLead: true, isReviewer: false });
   const detected = await detectConflicts(groupId, 'manual');
   check('依赖冲突检测', detected.created >= 1, JSON.stringify(detected));
   const conflictList = await listConflicts(groupId);

@@ -7,9 +7,19 @@ import {
   users
 } from '../db/schema';
 import type { AddEnrollmentInput } from '@/lib/validation/courses';
+import { hashPassword } from '@/lib/auth/session';
+import { logAudit, notify } from './notifications';
+import { passwordTargetError } from '@/lib/roster-policy';
 
 export type EnrollmentRow = CourseMembership & {
-  user: { id: number; name: string | null; email: string; studentNo: string | null };
+  user: {
+    id: number;
+    name: string | null;
+    email: string;
+    studentNo: string | null;
+    /** 从未登录过（导入名单建的占位账号）：教师需要知道谁还没拿到口令 */
+    lastLoginAt: Date | null;
+  };
   className: string | null;
 };
 
@@ -26,8 +36,9 @@ export type AddEnrollmentResult = {
 };
 
 /**
- * 单个加入名单。S1 简化策略：教师代建账号（随机密码占位，学生首次登录走密码重置），
- * 标记 user.status='invited'；完整的邮件邀请接受流属 B-16 期。
+ * 单个加入名单。S1 简化策略：教师代建账号（随机密码占位，不可登录），
+ * 标记 user.status='invited'；学生要等教师在名单页设置了初始口令才能登录
+ * （setMemberPassword，项目没有邮件通道，做不了邮件邀请与密码重置）。
  *
  * 三个口径要点：
  * 1. 查重同时按 email 与 studentNo（有值才比）：只按 email 查会让「学号已存在、邮箱换了」的行
@@ -74,6 +85,25 @@ export async function addEnrollment(
           .returning();
         user = restoredUser;
         restored = true;
+      }
+      const existingUser = user;
+      if (existingUser) {
+        // 回填：按邮箱命中的已有账号常常没有姓名/学号（学生自己注册时只填了邮箱）。
+        // 不回填的话名单上这一行一直是「—」，按学号排序也永远排在最后。只补空缺，不覆盖已有值。
+        const fills: Partial<typeof users.$inferInsert> = {};
+        if (input.name && !existingUser.name) fills.name = input.name;
+        if (
+          input.studentNo &&
+          !existingUser.studentNo &&
+          // 学号唯一：另一个账号已经占着这个学号时不能回填，否则撞唯一约束
+          !candidates.some((c) => c.id !== existingUser.id && c.studentNo === input.studentNo)
+        ) {
+          fills.studentNo = input.studentNo;
+        }
+        if (Object.keys(fills).length > 0) {
+          const [filled] = await tx.update(users).set(fills).where(eq(users.id, existingUser.id)).returning();
+          user = filled;
+        }
       }
     } else {
       // 随机密码占位：不可登录，需走密码重置后才能使用（status=invited）
@@ -151,7 +181,9 @@ export async function addEnrollment(
 
 export async function listEnrollments(
   courseId: number,
-  page?: { offset: number; limit: number }
+  page?: { offset: number; limit: number },
+  /** 默认只列在册成员；'dropped' / 'all' 用来查看与恢复已退课的人（否则他们一旦退课就再也找不回来） */
+  status: 'active' | 'dropped' | 'all' = 'active'
 ): Promise<EnrollmentRow[]> {
   const base = db
     .select({
@@ -160,7 +192,8 @@ export async function listEnrollments(
         id: users.id,
         name: users.name,
         email: users.email,
-        studentNo: users.studentNo
+        studentNo: users.studentNo,
+        lastLoginAt: users.lastLoginAt
       },
       className: classes.name
     })
@@ -170,7 +203,7 @@ export async function listEnrollments(
     .where(
       and(
         eq(courseMemberships.courseId, courseId),
-        eq(courseMemberships.status, 'active')
+        status === 'all' ? undefined : eq(courseMemberships.status, status)
       )
     )
     .orderBy(sql`${users.studentNo} NULLS LAST, ${users.id}`);
@@ -179,6 +212,68 @@ export async function listEnrollments(
   const rows = page ? await base.offset(page.offset).limit(page.limit) : await base;
 
   return rows.map((r) => ({ ...r.membership, user: r.user, className: r.className }));
+}
+
+/**
+ * 教师给名单里的学生设置登录口令（优化方案 H1：学生激活断点）。
+ *
+ * 导入名单创建的是随机密码的占位账号；项目没有邮件通道，「忘记密码」做不了，
+ * 教师是唯一能让学生恢复登录的人——此前全站没有任何设置口令的入口。
+ * - 只对学生（队员/队长）开放，教师与助教的密码各自在「账号安全」页修改；
+ * - 从未登录过的账号：这是「初始口令」；
+ * - 登录过的账号：相当于重置，原口令立即失效——会通知该学生，并记入审计。
+ * 审计里只记「谁给谁设置了」，不记口令本身。
+ */
+export async function setMemberPassword(
+  membershipId: number,
+  actor: { id: number; role: string },
+  password: string
+): Promise<{ ok: true; neverSignedIn: boolean } | { ok: false; status: 400 | 403 | 404; error: string }> {
+  const [membership] = await db
+    .select()
+    .from(courseMemberships)
+    .where(eq(courseMemberships.id, membershipId))
+    .limit(1);
+  if (!membership) return { ok: false, status: 404, error: '成员不存在' };
+
+  const denied = passwordTargetError(membership.role, membership.userId === actor.id);
+  if (denied) return { ok: false, status: denied.status, error: denied.error };
+
+  const [target] = await db
+    .select({ id: users.id, lastLoginAt: users.lastLoginAt, deletedAt: users.deletedAt })
+    .from(users)
+    .where(eq(users.id, membership.userId))
+    .limit(1);
+  if (!target || target.deletedAt) {
+    return { ok: false, status: 404, error: '该成员的账号已不存在' };
+  }
+
+  const neverSignedIn = target.lastLoginAt === null;
+  await db
+    .update(users)
+    .set({ passwordHash: await hashPassword(password), status: 'active' })
+    .where(eq(users.id, target.id));
+
+  await logAudit({
+    actorId: actor.id,
+    actorRole: actor.role,
+    action: neverSignedIn ? 'member_password_set' : 'member_password_reset',
+    targetType: 'course_membership',
+    targetId: membershipId,
+    after: { userId: target.id }
+  });
+
+  // 登录过的账号被重置口令，本人必须知道：这是防止账号被悄悄接管的那道提醒
+  if (!neverSignedIn) {
+    await notify([target.id], {
+      type: 'password_reset',
+      title: '你的登录口令已被教师重置',
+      body: '原口令已失效，请用教师告诉你的新口令登录。如果这不是你本人申请的，请立即联系教师。',
+      link: '/dashboard/security',
+      priority: 'urgent'
+    });
+  }
+  return { ok: true, neverSignedIn };
 }
 
 export type CsvImportReport = {

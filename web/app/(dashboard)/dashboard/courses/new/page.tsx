@@ -9,13 +9,7 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Slider } from '@/components/ui/slider';
 import { Callout, PageShell, Panel } from '@/components/page-shell';
-
-/** 后续步骤统一校验：非 2xx 抛错，文案优先用服务端 error（避免把 404 HTML 当成 JSON 解析）。 */
-async function ensureOk(res: Response, fallback: string) {
-  if (res.ok) return;
-  const body = (await res.json().catch(() => null)) as { error?: string } | null;
-  throw new Error((body && body.error) || fallback);
-}
+import { apiSend, describeApiError } from '@/lib/api/client';
 
 /** 建课向导（规格书 P-03）：①基本信息 ②分组策略 ③邀请学生 ④完成。 */
 export default function NewCoursePage() {
@@ -64,17 +58,17 @@ export default function NewCoursePage() {
     let courseId: number | null = null;
     try {
       // 1) 建课
-      const createRes = await fetch('/api/courses', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: name.trim(), code: code.trim() || undefined, term, description: description.trim() || undefined })
+      const createBody = await apiSend<{ course?: { id?: number } }>('/api/courses', {
+        body: {
+          name: name.trim(),
+          code: code.trim() || undefined,
+          term,
+          description: description.trim() || undefined
+        }
       });
-      const createBody = (await createRes.json().catch(() => null)) as
-        | { course?: { id?: number }; error?: string }
-        | null;
       const newCourseId = createBody?.course?.id;
-      if (!createRes.ok || typeof newCourseId !== 'number') {
-        throw new Error((createBody && createBody.error) || '建课失败');
+      if (typeof newCourseId !== 'number') {
+        throw new Error('建课失败：服务端没有返回课程 id');
       }
       courseId = newCourseId;
       // 立刻落地 course.id：后面 settings / 导入 / 切换上下文任一步失败，
@@ -82,10 +76,9 @@ export default function NewCoursePage() {
       setCreatedCourseId(courseId);
 
       // 2) 分组策略
-      const settingsRes = await fetch(`/api/courses/${courseId}/settings`, {
+      await apiSend(`/api/courses/${courseId}/settings`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           groupCount,
           minGroupSize: minSize,
           maxGroupSize: maxSize,
@@ -96,9 +89,8 @@ export default function NewCoursePage() {
           wArtifact,
           wProcess,
           wPeer
-        })
+        }
       });
-      await ensureOk(settingsRes, '分组策略保存失败');
 
       // 3) 名单导入（可选）
       const lines = emails
@@ -107,24 +99,14 @@ export default function NewCoursePage() {
         .filter(Boolean);
       if (lines.length > 0) {
         const csv = ['email', ...lines].join('\n');
-        const importRes = await fetch(`/api/courses/${courseId}/enrollments/import`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ csv })
-        });
-        await ensureOk(importRes, '名单导入失败');
+        await apiSend(`/api/courses/${courseId}/enrollments/import`, { body: { csv } });
       }
 
       // 4) 进入课程
-      const switchRes = await fetch('/api/me/switch-context', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ courseId })
-      });
-      await ensureOk(switchRes, '切换课程失败');
+      await apiSend('/api/me/switch-context', { body: { courseId } });
       router.push(`/dashboard/courses/${courseId}`);
     } catch (err) {
-      const reason = err instanceof Error ? err.message : '提交失败，请重试';
+      const reason = describeApiError(err);
       // 课程已经建出来了：明确告知已落地，并把按钮换成跳转，避免用户再点一次建重复课
       setError(
         courseId === null
@@ -239,7 +221,8 @@ export default function NewCoursePage() {
                   placeholder={'zhangsan@example.com\nlisi@example.com'}
                 />
                 <p className="text-xs text-muted-foreground">
-                  提交后自动加入名单；学生首次登录需通过密码重置设置密码。
+                  提交后自动加入名单。学生的账号要等你在「名单与班级」里设置了登录口令才能登录——
+                  项目没有邮件通道，做不了邮件邀请。
                 </p>
               </div>
               <div className="flex justify-between">

@@ -9,7 +9,7 @@ import { PageShell, Panel } from '@/components/page-shell';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Textarea } from '@/components/ui/textarea';
 import { QueryError } from '@/components/query-state';
-import { swrFetcher } from '@/lib/api/client';
+import { apiSend, describeApiError, swrFetcher } from '@/lib/api/client';
 
 type Target = {
   userId: number;
@@ -72,29 +72,19 @@ export default function MyReviewsPage({ params }: { params: Promise<{ id: string
     setSubmitting(revieweeId);
     setErrors((prev) => ({ ...prev, [revieweeId]: '' }));
     try {
-      const res = await fetch(`/api/review-rounds/${openRound.id}/submissions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      await apiSend(`/api/review-rounds/${openRound.id}/submissions`, {
+        body: {
           revieweeId,
           scores: s,
           comment: comments[revieweeId] || undefined
-        })
+        }
       });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({ error: '响应不是 JSON' }));
-        // 失败不 mutate、不清空已填内容：学生能看到原因并直接重试
-        setErrors((prev) => ({
-          ...prev,
-          [revieweeId]: body.error ?? `提交失败（HTTP ${res.status}）`
-        }));
-        return;
-      }
       await mutate();
     } catch (err) {
+      // 失败不 mutate、不清空已填内容：学生能看到原因并直接重试
       setErrors((prev) => ({
         ...prev,
-        [revieweeId]: err instanceof Error ? err.message : '网络错误，请重试'
+        [revieweeId]: describeApiError(err)
       }));
     } finally {
       setSubmitting(null);
@@ -171,7 +161,10 @@ export default function MyReviewsPage({ params }: { params: Promise<{ id: string
           {targets.map((t: any) => (
             <article
               key={t.userId}
-              className={`space-y-3 py-4 first:pt-0 last:pb-0 ${t.submitted ? 'opacity-60' : ''}`}
+              className={`space-y-3 py-4 first:pt-0 last:pb-0 ${
+                // 已提交的只降字色：opacity 连背景一起压暗，深色模式下对比度不足
+                t.submitted ? 'text-muted-foreground' : ''
+              }`}
             >
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-sm font-medium">
@@ -204,7 +197,7 @@ export default function MyReviewsPage({ params }: { params: Promise<{ id: string
                                 key={n}
                                 aria-pressed={v === n}
                                 aria-label={`${d.label} ${n} 分`}
-                                className={`h-6 w-6 rounded text-xs ${
+                                className={`h-6 w-6 rounded text-xs transition-colors ${
                                   v === n
                                     ? 'bg-primary text-primary-foreground'
                                     : 'bg-muted hover:bg-accent'

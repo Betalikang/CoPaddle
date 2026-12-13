@@ -1,5 +1,5 @@
 import './globals.css';
-import type { Metadata, Viewport } from 'next';
+import type { Metadata } from 'next';
 import { Manrope } from 'next/font/google';
 import { getUser, toPublicUser } from '@/lib/db/queries';
 import { SWRConfig } from 'swr';
@@ -11,10 +11,7 @@ export const metadata: Metadata = {
   title: '共桨 CoPaddle · AI 小组协作调度系统',
   description: '让多人协作变成一条可调度、可归因的流水线。'
 };
-
-export const viewport: Viewport = {
-  maximumScale: 1
-};
+// 不再设 maximumScale: 1——它禁止缩放，低视力用户在手机上没法放大页面（WCAG 1.4.4）。
 
 const manrope = Manrope({ subsets: ['latin'] });
 

@@ -12,13 +12,14 @@ import {
   type DragEndEvent,
   type DragStartEvent,
 } from '@dnd-kit/core';
-import { CheckCircle2, Link2, Search, SearchX, Trash2, UserPlus } from 'lucide-react';
+import { CheckCircle2, Link2, Pencil, Search, SearchX, Trash2, UserPlus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Panel } from '@/components/page-shell';
 import { EmptyState } from '@/components/empty-state';
 import { Input } from '@/components/ui/input';
 import { Pager, usePagination } from '@/components/ui/pager';
+import { statusChangeProblem } from '@/lib/task-status';
 import {
   Table,
   TableBody,
@@ -66,9 +67,11 @@ export default function TaskListPanel({
   view,
   onViewChange,
   onChangeStatus,
+  onOpenEdit,
   onOpenAssign,
   onOpenDep,
   onRemoveTask,
+  onRejectMove,
   highlightId
 }: {
   tasks: Task[];
@@ -80,9 +83,12 @@ export default function TaskListPanel({
   view: 'list' | 'board';
   onViewChange: (view: 'list' | 'board') => void;
   onChangeStatus: (task: Task, toStatus: string) => Promise<void>;
+  onOpenEdit: (task: Task) => void;
   onOpenAssign: (task: Task) => void;
   onOpenDep: (task: Task) => void;
   onRemoveTask: (task: Task) => void;
+  /** 看板上做不了的一次拖动（如主责把「审阅中」拖到「已完成」）：原因要给用户看见 */
+  onRejectMove?: (task: Task, reason: string) => void;
   highlightId: number | null;
 }) {
   const [kw, setKw] = useState('');
@@ -146,6 +152,19 @@ export default function TaskListPanel({
     taskPager.setPage(1);
   }, [kw, statusFilter, focusFilter, sortBy, taskPager.setPage]);
 
+  /** 我在这条任务上的身份：决定我能把它流转到哪些状态（规则见 lib/task-status.ts）。 */
+  const actorOf = (taskId: number) => {
+    const mine = assignedByTask.get(taskId) ?? [];
+    return {
+      canManage,
+      isLead: mine.some((a) => a.userId === myUserId && a.raci === 'lead'),
+      isReviewer: mine.some((a) => a.userId === myUserId && a.raci === 'reviewer')
+    };
+  };
+  /** 这一步流转我做不了的原因；null = 可以做。与服务端路由用的是同一份规则。 */
+  const moveProblem = (task: Task, toStatus: string) =>
+    statusChangeProblem({ from: task.status, to: toStatus, ...actorOf(task.id) });
+
   const filtering =
     kw.trim() !== '' || statusFilter !== 'all' || focusFilter !== 'all';
 
@@ -179,12 +198,12 @@ export default function TaskListPanel({
           assignments={assignments}
           memberMap={memberMap}
           onMove={onChangeStatus}
-          canMoveTask={(t) =>
-            canManage ||
-            assignments.some(
-              (a) => a.taskId === t.id && a.raci === 'lead' && a.userId === myUserId
-            )
-          }
+          canMoveTask={(t) => {
+            const { isLead, isReviewer } = actorOf(t.id);
+            return canManage || isLead || isReviewer;
+          }}
+          moveProblem={moveProblem}
+          onReject={onRejectMove}
         />
       ) : (
         <div className="space-y-3">
@@ -278,16 +297,19 @@ export default function TaskListPanel({
                       .sort(
                         (a, b) => RACI_ORDER.indexOf(a.raci) - RACI_ORDER.indexOf(b.raci)
                       );
-                    const nexts = NEXT_STATUS[t.status] ?? [];
+                    // 下拉里只列我做得了的流转：主责的「审阅中」任务不再出现「已完成」
+                    const nexts = (NEXT_STATUS[t.status] ?? []).filter(
+                      (s) => moveProblem(t, s) === null
+                    );
                     const upstream = deps
                       .filter((d) => d.taskId === t.id)
                       .map((d) => depName.get(d.dependsOnId))
                       .filter((d): d is Task => Boolean(d));
                     const due = dueText(t.dueAt, t.status);
-                    const isMyLead = assigned.some(
-                      (a) => a.userId === myUserId && a.raci === 'lead'
-                    );
-                    const canMove = canManage || isMyLead;
+                    const { isLead: isMyLead, isReviewer: isMyReviewer } = actorOf(t.id);
+                    const canMove = canManage || isMyLead || isMyReviewer;
+                    // 只以审阅人身份参与：唯一能做的是确认完成，给一个直白的按钮而不是单选项的下拉
+                    const reviewOnly = !canManage && !isMyLead && isMyReviewer && nexts.includes('done');
                     return (
                       <TableRow
                         key={t.id}
@@ -332,6 +354,10 @@ export default function TaskListPanel({
                             {t.blockedReason && (
                               <span className="text-destructive">阻塞：{t.blockedReason}</span>
                             )}
+                            {/* 下拉里少了「已完成」这一项，要说清楚为什么：不是坏了，是在等别人确认 */}
+                            {isMyLead && !canManage && t.status === 'reviewing' && (
+                              <span>等审阅人、队长或老师确认完成</span>
+                            )}
                           </div>
                         </TableCell>
                         <TableCell className="py-2.5 pr-3 whitespace-nowrap">
@@ -374,7 +400,15 @@ export default function TaskListPanel({
                         </TableCell>
                         <TableCell className="py-2.5 pr-3">
                           <div className="flex flex-wrap items-center gap-1">
-                            {nexts.length > 0 && canMove ? (
+                            {reviewOnly ? (
+                              <Button
+                                size="sm"
+                                className="h-7 px-2 text-xs"
+                                onClick={() => void onChangeStatus(t, 'done')}
+                              >
+                                确认完成
+                              </Button>
+                            ) : nexts.length > 0 && canMove ? (
                               <Select onValueChange={(v) => void onChangeStatus(t, v)}>
                                 <SelectTrigger className="h-7 w-20 text-xs">
                                   <SelectValue placeholder="流转" />
@@ -407,6 +441,15 @@ export default function TaskListPanel({
                                   size="sm"
                                   variant="ghost"
                                   className="h-7 px-2 text-xs"
+                                  onClick={() => onOpenEdit(t)}
+                                >
+                                  <Pencil className="mr-1 h-3.5 w-3.5" />
+                                  编辑
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-7 px-2 text-xs"
                                   onClick={() => onOpenAssign(t)}
                                 >
                                   <UserPlus className="mr-1 h-3.5 w-3.5" />
@@ -421,10 +464,13 @@ export default function TaskListPanel({
                                   <Link2 className="mr-1 h-3.5 w-3.5" />
                                   依赖{depCountByTask.get(t.id) ? `(${depCountByTask.get(t.id)})` : ''}
                                 </Button>
+                                {/* 只有图标：必须带可访问名，读屏才知道这是删除 */}
                                 <Button
                                   size="sm"
                                   variant="ghost"
                                   className="h-7 px-2 text-destructive"
+                                  aria-label={`删除任务「${t.title}」`}
+                                  title="删除任务"
                                   onClick={() => onRemoveTask(t)}
                                 >
                                   <Trash2 className="h-3.5 w-3.5" />
@@ -461,13 +507,19 @@ function KanbanBoard({
   assignments,
   memberMap,
   onMove,
-  canMoveTask
+  canMoveTask,
+  moveProblem,
+  onReject
 }: {
   tasks: Task[];
   assignments: Assignment[];
   memberMap: Map<number, Member>;
   onMove: (task: Task, toStatus: string) => Promise<void>;
   canMoveTask: (task: Task) => boolean;
+  /** 这一步拖动做不了的原因；null = 可以做 */
+  moveProblem: (task: Task, toStatus: string) => string | null;
+  /** 做不了的拖动：卡片弹回原列，原因要让人看见 */
+  onReject?: (task: Task, reason: string) => void;
 }) {
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
   const [dragTask, setDragTask] = useState<Task | null>(null);
@@ -501,6 +553,12 @@ function KanbanBoard({
     const toStatus = String(over.id);
     const task = tasks.find((t) => t.id === taskId);
     if (!task || task.status === toStatus) return;
+    // 哪一列都能松手；做不了的（如主责把「审阅中」拖进「已完成」）不发请求，直接说原因
+    const problem = moveProblem(task, toStatus);
+    if (problem) {
+      onReject?.(task, problem);
+      return;
+    }
     void onMove(task, toStatus);
   }
 
@@ -613,7 +671,7 @@ function TaskCard({
       ref={overlay ? undefined : setNodeRef}
       {...(overlay || !draggable ? {} : listeners)}
       {...(overlay || !draggable ? {} : attributes)}
-      className={`rounded border bg-white p-2 text-xs shadow-sm ${
+      className={`rounded border bg-card p-2 text-xs shadow-sm ${
         draggable ? 'cursor-grab' : ''
       } ${isDragging || dragging ? 'opacity-50' : ''} ${overlay ? 'shadow-lg' : ''}`}
     >

@@ -3,11 +3,10 @@
 import { TeacherGate } from '@/components/course-role-gate';
 import useSWR from 'swr';
 import { use, useEffect, useMemo, useState } from 'react';
-import { School, Search, Upload, UserCog, Users } from 'lucide-react';
+import { KeyRound, School, Search, UserCog, Users } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import {
@@ -36,9 +35,14 @@ import { ClassShell, GroupPanelInClass } from '@/components/class-shell';
 import { Callout, PageShell, Panel } from '@/components/page-shell';
 import { EmptyState } from '@/components/empty-state';
 import { QueryError } from '@/components/query-state';
+import { ConfirmDialog } from '@/components/confirm-dialog';
 // 主表与未分班列表共用同一套分页原语
 import { Pager, usePagination } from '@/components/ui/pager';
-import { swrFetcher } from '@/lib/api/client';
+import { apiSend, describeApiError, swrFetcher } from '@/lib/api/client';
+import { canToggleCaptain, isStudentRole } from '@/lib/roster-policy';
+import { SetPasswordDialog } from './set-password-dialog';
+import { AddMemberDialog } from './add-member-dialog';
+import { ImportDialog } from './import-dialog';
 
 type Enrollment = {
   id: number;
@@ -46,7 +50,14 @@ type Enrollment = {
   status: string;
   classId: number | null;
   className: string | null;
-  user: { id: number; name: string | null; email: string; studentNo: string | null };
+  user: {
+    id: number;
+    name: string | null;
+    email: string;
+    studentNo: string | null;
+    /** 从未登录过：导入名单建的占位账号，还没拿到口令 */
+    lastLoginAt?: string | null;
+  };
 };
 
 const ROLE_LABEL: Record<string, string> = {
@@ -56,20 +67,24 @@ const ROLE_LABEL: Record<string, string> = {
   member: '队员'
 };
 
-const CSV_TEMPLATE = 'name,email,student_no,class_name';
-
-/** 名单管理（规格书 P-05）：可编辑表格 + CSV 导入（逐行校验报告）+ 技能卡填写进度。 */
+/**
+ * 名单管理（规格书 P-05）：可编辑表格 + CSV 导入（逐行校验报告）+ 技能卡填写进度。
+ * 单个添加、标退课 / 恢复、批量设队长与分班（优化方案 H1）。
+ */
 function RosterBody({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
 
+  const [showDropped, setShowDropped] = useState(false);
   const { data: enrollData, error, isLoading, mutate } = useSWR<{ enrollments: Enrollment[] }>(
-    `/api/courses/${id}/enrollments`,
+    // 默认只列在册成员；打开「显示已退课成员」时连同已退课的一起取，才能把他们恢复回来
+    `/api/courses/${id}/enrollments${showDropped ? '?status=all' : ''}`,
     swrFetcher
   );
-  const { data: cardData } = useSWR<{ filled: number; total: number }>(
-    `/api/courses/${id}/skill-cards`,
-    swrFetcher
-  );
+  const { data: cardData } = useSWR<{
+    filled: number;
+    total: number;
+    students?: { userId: number; submitted: boolean }[];
+  }>(`/api/courses/${id}/skill-cards`, swrFetcher);
   const {
     data: classData,
     error: classError,
@@ -80,46 +95,98 @@ function RosterBody({ params }: { params: Promise<{ id: string }> }) {
 
   const enrollments = enrollData?.enrollments ?? [];
   const classes = classData?.classes ?? [];
+  // 技能卡填写状态按人查（接口本来就按人返回，此前页面只用了汇总数）
+  const skillSubmitted = new Map((cardData?.students ?? []).map((s) => [s.userId, s.submitted]));
+  // 当前用户：教师/助教自己那一行不能显示「设为队长」「设置口令」（服务端都会拒）
+  const { data: me } = useSWR<{ id: number } | null>('/api/user', swrFetcher);
+  const myUserId = me?.id ?? null;
+  // 还没拿到登录口令的学生：教师一眼能看出激活还差谁
+  const notActivated = enrollments.filter(
+    (e) => isStudentRole(e.role) && e.user.lastLoginAt === null && e.status !== 'dropped'
+  ).length;
 
   // 班级筛选与课程页同一套；支持 ?classId= 直达（从班级卡片「名单管理」跳入）
   const [keyword, setKeyword] = useState('');
   const [roleFilter, setRoleFilter] = useState('all');
   const [classFilter, setClassFilter] = useState('all');
   const [editing, setEditing] = useState<Enrollment | null>(null);
-  // 审计 #56：队长切换单一在途（记录正在切换的 enrollment.id），双击只发一次互斥 PATCH
-  const [captainPending, setCaptainPending] = useState<number | null>(null);
-  // 审计 #56：失败提示改为页内渲染，不再用 window.alert
-  const [captainError, setCaptainError] = useState('');
+  const [passwordFor, setPasswordFor] = useState<Enrollment | null>(null);
+  /** 勾选的成员（enrollment.id）：批量操作的作用范围 */
+  const [selected, setSelected] = useState<Set<number>>(() => new Set());
+  const [bulkClass, setBulkClass] = useState('none');
+  const [bulkBusy, setBulkBusy] = useState(false);
+  // 写操作的结果在页面内渲染，不用 window.alert（审计 #56）
+  const [actionError, setActionError] = useState('');
+  const [actionNotice, setActionNotice] = useState('');
+  /** 等待确认的「标退课」目标 */
+  const [dropTargets, setDropTargets] = useState<Enrollment[] | null>(null);
 
   useEffect(() => {
     const q = new URLSearchParams(window.location.search).get('classId');
     if (q) setClassFilter(q);
   }, []);
 
+  /** 这一行能不能被勾选：只有学生、且不是操作者自己（服务端对这两类的修改都会拒） */
+  function selectable(e: Enrollment) {
+    return canToggleCaptain(e.role, e.user.id === myUserId) && e.status !== 'dropped';
+  }
+
+  function toggleSelected(id: number) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  /**
+   * 逐个修改成员。服务端没有批量接口，规则（不能改自己、助教不能改教师）在每个请求上各自生效；
+   * 串行发、单个失败只计数不中断，最后如实汇报几个人没成功、为什么。
+   */
+  async function patchMembers(targets: Enrollment[], patch: Record<string, unknown>, doneText: string) {
+    if (bulkBusy || targets.length === 0) return;
+    setBulkBusy(true);
+    setActionError('');
+    setActionNotice('');
+    const failed: string[] = [];
+    for (const e of targets) {
+      try {
+        await apiSend(`/api/enrollments/${e.id}`, { method: 'PATCH', body: patch });
+      } catch (err) {
+        failed.push(`${e.user.name ?? e.user.email}：${describeApiError(err)}`);
+      }
+    }
+    setBulkBusy(false);
+    setSelected(new Set());
+    await mutate();
+    await mutateClasses();
+    if (failed.length === 0) {
+      setActionNotice(`已${doneText} ${targets.length} 人`);
+    } else {
+      const succeeded = targets.length - failed.length;
+      setActionError(
+        `${doneText}：${succeeded} 人成功，${failed.length} 人没有成功——${failed.slice(0, 3).join('；')}${
+          failed.length > 3 ? '…' : ''
+        }`
+      );
+    }
+  }
+
   /** 队长指派（P-05 理想链路）：教师点一下，该学生本号登录即有队长权限。 */
   async function toggleCaptain(e: Enrollment, role: 'captain' | 'member') {
-    // 在途期间忽略重复点击：设为/取消队长是互斥操作，并发会互相覆盖
-    if (captainPending !== null) return;
-    setCaptainPending(e.id);
-    setCaptainError('');
-    try {
-      const res = await fetch(`/api/enrollments/${e.id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ role })
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({ error: '响应不是 JSON' }));
-        setCaptainError(body.error ?? `操作失败（HTTP ${res.status}）`);
-        return;
-      }
-      await mutate();
-      await mutateClasses();
-    } catch (err) {
-      setCaptainError(err instanceof Error ? err.message : '网络错误，请重试');
-    } finally {
-      setCaptainPending(null);
-    }
+    await patchMembers([e], { role }, role === 'captain' ? '设为队长' : '取消队长');
+  }
+
+  async function applyBulkClass() {
+    if (bulkClass === 'none') return;
+    const name = classes.find((c) => String(c.id) === bulkClass)?.name ?? '';
+    await patchMembers(
+      enrollments.filter((e) => selected.has(e.id)),
+      { classId: Number(bulkClass) },
+      `分到「${name}」`
+    );
+    setBulkClass('none');
   }
 
   const filtered = useMemo(() => {
@@ -142,6 +209,9 @@ function RosterBody({ params }: { params: Promise<{ id: string }> }) {
   const PAGE_SIZE = 20;
   const rosterPager = usePagination(filtered, PAGE_SIZE);
   const paged = rosterPager.pageItems;
+  /** 勾选里真正能操作的成员（筛选或切页后勾选可能落在看不见的行上） */
+  const selectedRows = enrollments.filter((e) => selected.has(e.id) && selectable(e));
+  const pageSelectable = paged.filter((e) => selectable(e));
 
   // 筛选变化回到第一页
   useEffect(() => {
@@ -188,7 +258,36 @@ function RosterBody({ params }: { params: Promise<{ id: string }> }) {
           : '导入名单、分班、指定队长；学生用本人账号登录后即获得这里设置的角色权限。'
       }
       width="wide"
-      actions={<ImportDialog courseId={id} onDone={() => { mutate(); mutateClasses(); }} />}
+      actions={
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="flex items-center gap-1.5 text-sm text-muted-foreground">
+            <input
+              type="checkbox"
+              className="size-4 accent-primary"
+                          style={{ padding: '4px' }}
+              checked={showDropped}
+              onChange={(e) => {
+                setShowDropped(e.target.checked);
+                setSelected(new Set());
+              }}
+            />
+            显示已退课成员
+          </label>
+          <ImportDialog
+            courseId={id}
+            existing={enrollments.map((e) => ({
+              email: e.user.email,
+              studentNo: e.user.studentNo,
+              name: e.user.name,
+              className: e.className
+            }))}
+            onDone={() => {
+              mutate();
+              mutateClasses();
+            }}
+          />
+        </div>
+      }
     >
       <div className="space-y-4">
         {/* 班级读失败时不能落到 ClassPanel 的「还没有班级」空态：那是把无权限/故障说成没数据 */}
@@ -208,6 +307,14 @@ function RosterBody({ params }: { params: Promise<{ id: string }> }) {
               mutate();
             }}
           />
+        )}
+
+        {/* 激活还差谁：导入名单建的账号没有可用口令，不说的话教师会以为导入完学生就能登录 */}
+        {notActivated > 0 && (
+          <Callout tone="warn" title={`还有 ${notActivated} 名学生没有登录过`}>
+            导入名单时创建的账号没有可用口令。在下方名单里点「设置口令」，把口令告诉对应的
+            {notActivated === 1 ? '学生' : '学生们'}，{notActivated === 1 ? 'TA' : '他们'}才能登录。
+          </Callout>
         )}
 
         <Panel
@@ -255,36 +362,156 @@ function RosterBody({ params }: { params: Promise<{ id: string }> }) {
             </div>
           </div>
 
-          {captainError && (
+          {actionError && (
             <div className="mb-3">
-              <Callout tone="danger" title="队长设置未生效">{captainError}</Callout>
+              <Callout tone="danger" title="操作没有全部成功">{actionError}</Callout>
+            </div>
+          )}
+          {actionNotice && (
+            <p role="status" className="mb-3 text-sm text-success">{actionNotice}</p>
+          )}
+
+          {/* 批量操作栏：勾选了人才出现 */}
+          {selected.size > 0 && (
+            <div
+              role="region"
+              aria-label="批量操作"
+              className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border bg-muted/30 px-3 py-2"
+            >
+              <span className="text-sm font-medium">已选 {selectedRows.length} 人</span>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={bulkBusy}
+                onClick={() => void patchMembers(selectedRows, { role: 'captain' }, '设为队长')}
+              >
+                设为队长
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={bulkBusy}
+                onClick={() => void patchMembers(selectedRows, { role: 'member' }, '取消队长')}
+              >
+                取消队长
+              </Button>
+              <Select value={bulkClass} onValueChange={setBulkClass} disabled={bulkBusy}>
+                <SelectTrigger aria-label="批量分到哪个班" className="h-8 w-36 text-xs">
+                  <SelectValue placeholder="分班…" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="none">分班…</SelectItem>
+                  {classes.map((c) => (
+                    <SelectItem key={c.id} value={String(c.id)}>
+                      {c.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <Button size="sm" variant="outline" disabled={bulkBusy || bulkClass === 'none'} onClick={() => void applyBulkClass()}>
+                分班
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="text-destructive"
+                disabled={bulkBusy}
+                onClick={() => setDropTargets(selectedRows)}
+              >
+                标为退课
+              </Button>
+              <Button size="sm" variant="ghost" disabled={bulkBusy} onClick={() => setSelected(new Set())}>
+                取消选择
+              </Button>
+              <span className="w-full text-xs text-muted-foreground">
+                同一个小组只会保留一名队长：给同组的两个人都设队长时，后设的顶替先设的。
+              </span>
             </div>
           )}
 
           {filtered.length === 0 ? (
             <p className="py-8 text-center text-sm text-muted-foreground">
-              没有匹配的成员。用右上角「导入 CSV」批量加入。
+              没有匹配的成员。用右上角「添加成员」或「导入 CSV」加入。
             </p>
           ) : (
             <>
               <Table>
                 <TableHeader>
                   <TableRow>
+                    <TableHead className="w-10">
+                      <input
+                        type="checkbox"
+                        aria-label="全选本页可操作的学生"
+                        className="size-6 accent-primary"
+                        ref={(el) => {
+                          // 受控不了的原生勾选框：按「本页可勾选的都勾上了」同步显示
+                          if (el) el.checked = pageSelectable.length > 0 && pageSelectable.every((e) => selected.has(e.id));
+                        }}
+                        onChange={(ev) =>
+                          setSelected((prev) => {
+                            const next = new Set(prev);
+                            for (const e of pageSelectable) {
+                              if (ev.target.checked) next.add(e.id);
+                              else next.delete(e.id);
+                            }
+                            return next;
+                          })
+                        }
+                      />
+                    </TableHead>
                     <TableHead>学号</TableHead>
                     <TableHead>姓名</TableHead>
                     <TableHead>邮箱</TableHead>
                     <TableHead>班级</TableHead>
+                    <TableHead>技能卡</TableHead>
                     <TableHead>角色</TableHead>
                     <TableHead className="text-right">操作</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {paged.map((e) => (
-                    <TableRow key={e.id}>
+                  {paged.map((e) => {
+                    // 设为队长、设置口令都只对学生开放，且不能对自己
+                    const isSelf = e.user.id === myUserId;
+                    const student = isStudentRole(e.role);
+                    const dropped = e.status === 'dropped';
+                    const neverSignedIn = student && e.user.lastLoginAt === null && !dropped;
+                    return (
+                    <TableRow key={e.id} className={dropped ? 'text-muted-foreground' : ''}>
+                      <TableCell>
+                        {selectable(e) && (
+                          <input
+                            type="checkbox"
+                            aria-label={`选择 ${e.user.name ?? e.user.email}`}
+                            className="size-6 accent-primary"
+                            checked={selected.has(e.id)}
+                            disabled={bulkBusy}
+                            onChange={() => toggleSelected(e.id)}
+                          />
+                        )}
+                      </TableCell>
                       <TableCell className="tabular-nums">{e.user.studentNo ?? '—'}</TableCell>
-                      <TableCell>{e.user.name ?? '—'}</TableCell>
+                      <TableCell>
+                        {e.user.name ?? '—'}
+                        {neverSignedIn && (
+                          <Badge variant="outline" className="ml-2 border-warning/50 text-warning">
+                            未激活
+                          </Badge>
+                        )}
+                        {dropped && <Badge variant="secondary" className="ml-2">已退课</Badge>}
+                      </TableCell>
                       <TableCell className="text-muted-foreground">{e.user.email}</TableCell>
                       <TableCell>{e.className ?? '—'}</TableCell>
+                      <TableCell>
+                        {student ? (
+                          skillSubmitted.get(e.user.id) ? (
+                            <span className="text-xs text-muted-foreground">已填</span>
+                          ) : (
+                            <Badge variant="outline" className="border-warning/50 text-warning">未填</Badge>
+                          )
+                        ) : (
+                          <span className="text-xs text-muted-foreground">—</span>
+                        )}
+                      </TableCell>
                       <TableCell>
                         <Badge variant={e.role === 'teacher' ? 'default' : 'outline'}>
                           {ROLE_LABEL[e.role] ?? e.role}
@@ -292,24 +519,51 @@ function RosterBody({ params }: { params: Promise<{ id: string }> }) {
                       </TableCell>
                       <TableCell className="text-right">
                         <div className="flex justify-end gap-1">
-                          {e.role === 'captain' ? (
+                          {dropped ? (
                             <Button
                               variant="ghost"
                               size="sm"
-                              disabled={captainPending !== null}
-                              onClick={() => toggleCaptain(e, 'member')}
+                              disabled={bulkBusy}
+                              onClick={() => void patchMembers([e], { status: 'active' }, '恢复在册')}
                             >
-                              {captainPending === e.id ? '切换中…' : '取消队长'}
+                              恢复在册
                             </Button>
                           ) : (
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              disabled={captainPending !== null}
-                              onClick={() => toggleCaptain(e, 'captain')}
-                            >
-                              {captainPending === e.id ? '切换中…' : '设为队长'}
-                            </Button>
+                            <>
+                              {canToggleCaptain(e.role, isSelf) &&
+                                (e.role === 'captain' ? (
+                                  <Button variant="ghost" size="sm" disabled={bulkBusy} onClick={() => void toggleCaptain(e, 'member')}>
+                                    取消队长
+                                  </Button>
+                                ) : (
+                                  <Button variant="ghost" size="sm" disabled={bulkBusy} onClick={() => void toggleCaptain(e, 'captain')}>
+                                    设为队长
+                                  </Button>
+                                ))}
+                              {student && !isSelf && (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  aria-label={`${neverSignedIn ? '设置' : '重置'}${e.user.name ?? '该学生'}的登录口令`}
+                                  onClick={() => setPasswordFor(e)}
+                                >
+                                  <KeyRound className="mr-1 h-4 w-4" />
+                                  {neverSignedIn ? '设置口令' : '重置口令'}
+                                </Button>
+                              )}
+                              {student && !isSelf && (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  className="text-destructive"
+                                  aria-label={`将 ${e.user.name ?? '该学生'} 标为退课`}
+                                  disabled={bulkBusy}
+                                  onClick={() => setDropTargets([e])}
+                                >
+                                  标为退课
+                                </Button>
+                              )}
+                            </>
                           )}
                           <Button variant="ghost" size="sm" onClick={() => setEditing(e)}>
                             <UserCog className="mr-1 h-4 w-4" />
@@ -318,7 +572,8 @@ function RosterBody({ params }: { params: Promise<{ id: string }> }) {
                         </div>
                       </TableCell>
                     </TableRow>
-                  ))}
+                    );
+                  })}
                 </TableBody>
               </Table>
               <Pager {...rosterPager.pagerProps} unit="人" />
@@ -326,6 +581,41 @@ function RosterBody({ params }: { params: Promise<{ id: string }> }) {
           )}
         </Panel>
       </div>
+
+      {/* 标退课影响小组：先把连带后果说清 */}
+      <ConfirmDialog
+        open={dropTargets !== null}
+        onOpenChange={(open) => {
+          if (!open) setDropTargets(null);
+        }}
+        tone="danger"
+        busy={bulkBusy}
+        title={dropTargets && dropTargets.length === 1
+          ? `将 ${dropTargets[0].user.name ?? '这名学生'} 标为退课？`
+          : `将 ${dropTargets?.length ?? 0} 名学生标为退课？`}
+        description={
+          <>
+            标为退课的学生将无法再访问这门课，并会退出所在的小组：如果 TA 是队长，该组会失去队长；
+            指派给 TA 的任务会被撤回，需要由队长重新指派。
+            之后打开「显示已退课成员」可以恢复在册，但恢复后不会自动回到小组，需要重新分组。
+          </>
+        }
+        confirmLabel="标为退课"
+        onConfirm={() => {
+          const targets = dropTargets ?? [];
+          setDropTargets(null);
+          void patchMembers(targets, { status: 'dropped' }, '标为退课');
+        }}
+      />
+
+      <AddMemberDialog
+        courseId={id}
+        classes={classes}
+        onDone={() => {
+          mutate();
+          mutateClasses();
+        }}
+      />
 
       {editing && (
         <EditMemberDialog
@@ -337,6 +627,15 @@ function RosterBody({ params }: { params: Promise<{ id: string }> }) {
             mutate();
             mutateClasses();
           }}
+        />
+      )}
+
+      {passwordFor && (
+        <SetPasswordDialog
+          key={passwordFor.id}
+          enrollment={passwordFor}
+          onClose={() => setPasswordFor(null)}
+          onDone={() => void mutate()}
         />
       )}
     </PageShell>
@@ -358,6 +657,9 @@ function ClassPanel({
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
+  /** 待删除的班级 / 待解散的小组：走页面内确认框（原先 window.confirm，样式与读屏都不受控） */
+  const [removing, setRemoving] = useState<{ id: number; name: string } | null>(null);
+  const [dissolving, setDissolving] = useState<{ id: number; name: string } | null>(null);
 
   const { data: groupsData, error: groupsError, mutate: mutateGroups } = useSWR<{
     groups: {
@@ -388,22 +690,13 @@ function ClassPanel({
     setBusy(true);
     setMsg('');
     try {
-      const res = await fetch(`/api/courses/${courseId}/classes`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: trimmed })
-      });
-      const body = await res.json().catch(() => ({ error: '响应不是 JSON' }));
-      if (!res.ok) {
-        setMsg(body.error ?? `创建失败（HTTP ${res.status}）`);
-        return;
-      }
+      await apiSend(`/api/courses/${courseId}/classes`, { body: { name: trimmed } });
       setName('');
       setOpen(false);
       setMsg('');
       onChanged();
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : '网络错误，创建失败');
+      setMsg(describeApiError(err));
     } finally {
       setBusy(false);
     }
@@ -414,62 +707,55 @@ function ClassPanel({
     if (!next || next.trim() === c.name) return;
     setBusy(true);
     try {
-      const res = await fetch(`/api/courses/${courseId}/classes/${c.id}`, {
+      await apiSend(`/api/courses/${courseId}/classes/${c.id}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: next.trim() })
+        body: { name: next.trim() }
       });
-      const body = await res.json().catch(() => ({ error: '响应不是 JSON' }));
-      if (!res.ok) setMsg(body.error ?? '改名失败');
-      else {
-        setMsg('');
-        onChanged();
-      }
+      setMsg('');
+      onChanged();
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : '网络错误');
+      setMsg(describeApiError(err));
     } finally {
       setBusy(false);
     }
   }
 
-  async function remove(c: { id: number; name: string; groupCount: number }) {
+  /** 确认框之后才执行：删除前先算清还有没有进行中的小组。 */
+  async function remove() {
+    const c = removing;
+    if (!c) return;
     const active = allGroups.filter((g) => g.classId === c.id && g.status === 'active').length;
     if (active > 0) {
       setMsg(`「${c.name}」仍有 ${active} 个进行中小组，请先在下方解散`);
+      setRemoving(null);
       return;
     }
-    if (!window.confirm(`删除班级「${c.name}」？成员将回到未分班，不会移出名单。`)) return;
     setBusy(true);
     try {
-      const res = await fetch(`/api/courses/${courseId}/classes/${c.id}`, { method: 'DELETE' });
-      const body = await res.json().catch(() => ({ error: '响应不是 JSON' }));
-      if (!res.ok) setMsg(body.error ?? '删除失败');
-      else {
-        setMsg('');
-        onChanged();
-        void mutateGroups();
-      }
+      await apiSend(`/api/courses/${courseId}/classes/${c.id}`, { method: 'DELETE' });
+      setMsg('');
+      setRemoving(null);
+      onChanged();
+      void mutateGroups();
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : '网络错误');
+      setMsg(describeApiError(err));
     } finally {
       setBusy(false);
     }
   }
 
-  async function dissolveGroup(groupId: number, gname: string) {
-    if (!window.confirm(`解散「${gname}」？成员将回池，小组任务与交付物归档。`)) return;
+  async function dissolveGroup() {
+    const target = dissolving;
+    if (!target) return;
     setBusy(true);
     try {
-      const res = await fetch(`/api/groups/${groupId}/dissolve`, { method: 'POST' });
-      const body = await res.json().catch(() => ({ error: '响应不是 JSON' }));
-      if (!res.ok) setMsg(body.error ?? '解散失败');
-      else {
-        setMsg('');
-        void mutateGroups();
-        onChanged();
-      }
+      await apiSend(`/api/groups/${target.id}/dissolve`, { method: 'POST' });
+      setMsg('');
+      setDissolving(null);
+      void mutateGroups();
+      onChanged();
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : '网络错误');
+      setMsg(describeApiError(err));
     } finally {
       setBusy(false);
     }
@@ -578,7 +864,7 @@ function ClassPanel({
                       variant="ghost"
                       className="h-7 px-2 text-destructive"
                       disabled={busy}
-                      onClick={() => void remove(c)}
+                      onClick={() => setRemoving({ id: c.id, name: c.name })}
                     >
                       删除
                     </Button>
@@ -615,7 +901,7 @@ function ClassPanel({
                                 variant="ghost"
                                 className="ml-auto h-7 px-2 text-destructive"
                                 disabled={busy}
-                                onClick={() => void dissolveGroup(g.id, g.name)}
+                                onClick={() => setDissolving({ id: g.id, name: g.name })}
                               >
                                 解散
                               </Button>
@@ -663,7 +949,7 @@ function ClassPanel({
                         variant="ghost"
                         className="ml-auto h-7 px-2 text-destructive"
                         disabled={busy}
-                        onClick={() => void dissolveGroup(g.id, g.name)}
+                        onClick={() => setDissolving({ id: g.id, name: g.name })}
                       >
                         解散
                       </Button>
@@ -676,106 +962,35 @@ function ClassPanel({
           </GroupPanelInClass>
         </ClassShell>
       )}
+
+      {/* 删除班级：成员不会被移出名单，只是失去班级归属——说清后果再删 */}
+      <ConfirmDialog
+        open={removing !== null}
+        onOpenChange={(open) => {
+          if (!open) setRemoving(null);
+        }}
+        tone="danger"
+        busy={busy}
+        title={`删除班级「${removing?.name ?? ''}」？`}
+        description="成员将回到未分班，不会被移出名单；本班的小组需要先解散。此操作不能撤销。"
+        confirmLabel="删除班级"
+        onConfirm={() => void remove()}
+      />
+
+      {/* 解散小组：说清连带后果 */}
+      <ConfirmDialog
+        open={dissolving !== null}
+        onOpenChange={(open) => {
+          if (!open) setDissolving(null);
+        }}
+        tone="danger"
+        busy={busy}
+        title={`解散「${dissolving?.name ?? ''}」？`}
+        description="成员将回到分组池，可以重新参与分组；小组的任务与交付物归档、不再出现在相关页面。此操作不能撤销。"
+        confirmLabel="解散"
+        onConfirm={() => void dissolveGroup()}
+      />
     </Panel>
-  );
-}
-
-function ImportDialog({ courseId, onDone }: { courseId: string; onDone: () => void }) {
-  const [open, setOpen] = useState(false);
-  const [csv, setCsv] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-  const [report, setReport] = useState<{
-    total: number;
-    added: number;
-    skipped: number;
-    /** 已存在成员记录被刷新的行数（重复导入换班级/改状态时才有值，旧响应可能没有） */
-    updated?: number;
-    /** 命中已注销账号并恢复的行数 */
-    restored?: number;
-    errors: { row: number; message: string }[];
-  } | null>(null);
-  const [error, setError] = useState('');
-
-  async function submit() {
-    setSubmitting(true);
-    setError('');
-    try {
-      const res = await fetch(`/api/courses/${courseId}/enrollments/import`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ csv })
-      });
-      if (!res.ok) throw new Error((await res.json()).error ?? '导入失败');
-      const body = await res.json();
-      setReport(body.report);
-      onDone();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '导入失败');
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  function onFile(file: File) {
-    const reader = new FileReader();
-    reader.onload = () => setCsv(String(reader.result ?? ''));
-    reader.readAsText(file, 'utf-8');
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger asChild>
-        <Button>
-          <Upload className="mr-1 h-4 w-4" />
-          导入 CSV
-        </Button>
-      </DialogTrigger>
-      <DialogContent className="max-w-lg">
-        <DialogHeader>
-          <DialogTitle>批量导入名单</DialogTitle>
-        </DialogHeader>
-        <div className="space-y-3">
-          <p className="text-xs text-muted-foreground">
-            表头：<code className="rounded bg-muted px-1">{CSV_TEMPLATE}</code>
-            （class_name 可省略；已存在的学生自动跳过，不覆盖）
-          </p>
-          <Input type="file" accept=".csv,text/csv,text/plain" onChange={(e) => e.target.files?.[0] && onFile(e.target.files[0])} />
-          <Textarea
-            rows={8}
-            value={csv}
-            onChange={(e) => setCsv(e.target.value)}
-            placeholder={`${CSV_TEMPLATE}\n张三,zhangsan@example.com,20260001,数媒本24-1`}
-          />
-          {error && <p className="text-sm text-destructive">{error}</p>}
-          {report && (
-            <div className="rounded-md border p-3 text-sm">
-              <p>
-                共 {report.total} 行：新增 <strong>{report.added}</strong>，更新{' '}
-                <strong>{report.updated ?? 0}</strong>，跳过 <strong>{report.skipped}</strong>
-                {(report.restored ?? 0) > 0 && (
-                  <>
-                    ，恢复已注销账号 <strong>{report.restored}</strong>
-                  </>
-                )}
-              </p>
-              {report.errors.length > 0 && (
-                <ul className="mt-2 max-h-32 overflow-auto text-destructive">
-                  {report.errors.map((e, i) => (
-                    <li key={i}>第 {e.row} 行：{e.message}</li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
-          <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => setOpen(false)}>关闭</Button>
-            <Button disabled={submitting || !csv.trim()} onClick={submit}>
-              {submitting ? '导入中…' : '开始导入'}
-            </Button>
-          </div>
-        </div>
-      </DialogContent>
-    </Dialog>
   );
 }
 
@@ -801,23 +1016,17 @@ function EditMemberDialog({
     setSaving(true);
     setError('');
     try {
-      const res = await fetch(`/api/enrollments/${enrollment.id}`, {
+      await apiSend(`/api/enrollments/${enrollment.id}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           role,
           classId: classId === 'none' ? null : Number(classId)
-        })
+        }
       });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({ error: '响应不是 JSON' }));
-        // 保持弹窗打开、保留已选角色/班级，只提示原因，便于直接重试
-        setError(body.error ?? `保存失败（HTTP ${res.status}）`);
-        return;
-      }
       onDone();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存失败');
+      // 保持弹窗打开、保留已选角色/班级，只提示原因，便于直接重试
+      setError(describeApiError(err));
     } finally {
       setSaving(false);
     }

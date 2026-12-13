@@ -76,6 +76,24 @@ export async function groupMemberIds(groupId: number): Promise<number[]> {
   return rows.map((r) => r.userId);
 }
 
+/**
+ * 小组所属课程里某个页面的路径，用于通知里的链接。
+ *
+ * 课程页都在 `/dashboard/courses/[id]/…` 下；`/dashboard/tasks`、`/dashboard/contributions`
+ * 这种不带课程 id 的路径并不存在，学生点开通知只会得到 404。
+ */
+export async function groupCoursePath(
+  groupId: number,
+  page: '' | '/tasks' | '/contributions' = ''
+): Promise<string> {
+  const [row] = await db
+    .select({ courseId: groups.courseId })
+    .from(groups)
+    .where(eq(groups.id, groupId))
+    .limit(1);
+  return row ? `/dashboard/courses/${row.courseId}${page}` : '/dashboard';
+}
+
 /** 课程教师 id。 */
 export async function courseTeacherId(courseId: number): Promise<number | null> {
   const [c] = await db

@@ -46,6 +46,17 @@ const signInSchema = z.object({
   password: z.string().min(6, '密码至少 6 位').max(100)
 });
 
+/**
+ * 登录后回跳：表单里带着 ?redirect=（客户端 401 时由 redirectToSignIn 拼好），
+ * 只允许站内相对路径——绝对地址会被拿来钓鱼（//evil.com）。
+ * 登出动作也会带上「回来时的地址」，复用同一个守卫。
+ */
+function safeRedirectTarget(raw: FormDataEntryValue | null | undefined, fallback = '/dashboard'): string {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value || !value.startsWith('/') || value.startsWith('//')) return fallback;
+  return value;
+}
+
 export const signIn = validatedAction(signInSchema, async (data, formData) => {
   const { account, password } = data;
 
@@ -90,7 +101,8 @@ export const signIn = validatedAction(signInSchema, async (data, formData) => {
     logActivity(foundTeam?.id, foundUser.id, ActivityType.SIGN_IN)
   ]);
 
-  redirect('/dashboard');
+  // 回到登录前想看的那一页，而不是一律甩到 /dashboard（H4：接通登录回跳）
+  redirect(safeRedirectTarget(formData.get('redirect')));
 });
 
 const signUpSchema = z.object({
@@ -109,8 +121,11 @@ export const signUp = validatedAction(signUpSchema, async (data, formData) => {
     .limit(1);
 
   if (existingUser.length > 0) {
+    // 原来只说「注册失败，请重试」：学生重试多少次都一样，也不知道下一步该做什么。
+    // 最常见的情况是老师已经把 TA 加进了名单——那个账号要向老师要口令。
     return {
-      error: '注册失败，请重试。',
+      error:
+        '这个邮箱已经有账号了。如果老师已经把你加进课程名单，请向老师要登录口令后直接登录；忘记密码也请联系老师重置。',
       email,
       password
     };
@@ -205,7 +220,7 @@ export const signUp = validatedAction(signUpSchema, async (data, formData) => {
     setSession(createdUser)
   ]);
 
-  redirect('/dashboard');
+  redirect(safeRedirectTarget(formData.get('redirect')));
 });
 
 export async function signOut() {

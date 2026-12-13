@@ -13,6 +13,7 @@ import {
   users
 } from '../db/schema';
 import { cancelTaskInTx } from './tasks';
+import { logAudit } from './notifications';
 
 /**
  * 事务连接类型（从 db.transaction 的回调参数推导，不手写泛型）。
@@ -277,7 +278,8 @@ export async function triggerReplan(
       await notifyTx(tx, [teacherId], {
         type: 'replan_pending',
         title: '有小组触发重规划',
-        body: '「缩减范围/组间补位」方案需要你授权。',
+        // 如实表述：「缩减范围」要教师采纳才会生效；「组间补位」目前只是方案说明，采纳也不会借调成员
+        body: '「缩减范围」方案需要你采纳；「组间补位」目前只是方案说明，不会自动借调成员。',
         link,
         priority: 'normal',
         groupId
@@ -412,6 +414,7 @@ export async function listReplanEvents(groupId: number) {
 /**
  * 课程级重规划事件（重规划中心默认视图）。
  * 教师/助教看全班；队长/队员只看本组，避免整页落在无事件的第 0 组上。
+ * 触发对象（延期的是哪个任务）随事件一起带出：界面上要写「因为什么」。
  */
 export async function listCourseReplanEvents(
   courseId: number,
@@ -423,7 +426,7 @@ export async function listCourseReplanEvents(
     const mine = await db
       .select({ groupId: groupMembers.groupId })
       .from(groupMembers)
-      .innerJoin(groups, eq(groupMembers.groupId, groups.id))
+      .innerJoin(groups, eq(groups.id, groupMembers.groupId))
       .where(
         and(
           eq(groups.courseId, courseId),
@@ -439,17 +442,26 @@ export async function listCourseReplanEvents(
   const rows = await db
     .select({
       event: replanEvents,
-      groupName: groups.name
+      groupName: groups.name,
+      triggerTaskCode: tasks.code,
+      triggerTaskTitle: tasks.title
     })
     .from(replanEvents)
-    .innerJoin(groups, eq(replanEvents.groupId, groups.id))
+    .innerJoin(groups, eq(groups.id, replanEvents.groupId))
+    .leftJoin(tasks, eq(tasks.id, replanEvents.triggerTaskId))
     .where(
       groupIds
         ? and(eq(groups.courseId, courseId), inArray(replanEvents.groupId, groupIds))
         : eq(groups.courseId, courseId)
     )
     .orderBy(replanEvents.createdAt);
-  return withOptions(rows.map((r) => ({ ...r.event, groupName: r.groupName })));
+  return withOptions(
+    rows.map((r) => ({
+      ...r.event,
+      groupName: r.groupName,
+      triggerTask: r.triggerTaskCode ? { code: r.triggerTaskCode, title: r.triggerTaskTitle } : null
+    }))
+  );
 }
 
 /**
@@ -494,7 +506,7 @@ export async function adoptOption(
     return { error: '方案不存在' as const };
   }
 
-  return db
+  const result = await db
     .transaction(async (tx) => {
       const payload = (option.payload ?? []) as Record<string, unknown>[];
 
@@ -559,9 +571,28 @@ export async function adoptOption(
       }
       throw err;
     });
+
+  if (!('error' in result)) {
+    // 采纳会改派主责或取消任务，必须留痕：此前审计流水里查不到是谁、采纳了哪个方案
+    await logAudit({
+      actorId,
+      action: 'replan_adopt',
+      targetType: 'replan_event',
+      targetId: eventId,
+      after: {
+        optionId,
+        action: option.action,
+        label: option.label,
+        blocked: 'blocked' in result ? result.blocked : []
+      }
+    });
+  }
+  return result;
 }
 
-/** 拒绝方案（必须填理由，进审计）。只有待决策（pending）的事件可以驳回。 */
+/**
+ * 拒绝方案（必须填理由，理由进审计）。只有待决策（pending）的事件可以驳回。
+ */
 export async function rejectEvent(eventId: number, actorId: number, reason: string) {
   const [existing] = await db
     .select()
@@ -583,5 +614,13 @@ export async function rejectEvent(eventId: number, actorId: number, reason: stri
   if (!event) {
     return { error: '该重规划已处理，无法驳回' as const };
   }
+  // 界面上一直写着「理由进审计」，这里此前并没有写：补上
+  await logAudit({
+    actorId,
+    action: 'replan_reject',
+    targetType: 'replan_event',
+    targetId: eventId,
+    after: { reason }
+  });
   return { event };
 }

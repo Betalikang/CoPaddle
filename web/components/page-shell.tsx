@@ -130,11 +130,15 @@ export function Panel({
   提示条配色统一走语义色令牌（见 globals.css）。
   以前 warn 用 amber-900 文字、danger 用 --destructive，深浅两套变体各写一遍，
   且和页面里散落的 green-600 / rose-700 完全对不上。
+
+  正文改回前景色（语义色只留在边框与底色上）：提示条里的正文经常是长句
+  （后果说明、处理指引），整段红/黄字在纸上读起来费劲，也让标题与正文分不出层级。
+  info 是唯一例外——它本来就是「纸上的灰底注释」。
 */
 const CALLOUT_TONE = {
-  success: 'border-success/40 bg-success/10 text-success',
-  warn: 'border-warning/40 bg-warning/10 text-warning',
-  danger: 'border-danger/40 bg-danger/10 text-danger',
+  success: 'border-success/40 bg-success/10 text-foreground',
+  warn: 'border-warning/40 bg-warning/10 text-foreground',
+  danger: 'border-danger/40 bg-danger/10 text-foreground',
   info: 'border-border bg-muted/40 text-muted-foreground'
 } as const;
 
@@ -148,9 +152,28 @@ export function Callout({
   title?: ReactNode;
   children: ReactNode;
 }) {
+  // 语义色的左边线：底色 10% 在嵌套 Panel 里有时看不出色调归属，
+  // 2px 边线让「这是什么性质的提示」在扫读时先于文字被识别
+  const edge =
+    tone === 'success'
+      ? 'border-l-2 border-l-success'
+      : tone === 'warn'
+        ? 'border-l-2 border-l-warning'
+        : tone === 'danger'
+          ? 'border-l-2 border-l-danger'
+          : 'border-l-2 border-l-border';
   return (
-    <div className={cn('rounded-lg border px-4 py-3 text-sm', CALLOUT_TONE[tone])}>
-      {title && <p className="mb-1 font-medium">{title}</p>}
+    <div className={cn('rounded-lg border px-4 py-3 text-sm', edge, CALLOUT_TONE[tone])}>
+      {title && (
+        <p
+          className={cn(
+            'mb-1 font-medium',
+            tone === 'info' ? 'text-foreground' : tone === 'success' ? 'text-success' : tone === 'danger' ? 'text-danger' : 'text-warning'
+          )}
+        >
+          {title}
+        </p>
+      )}
       {children}
     </div>
   );

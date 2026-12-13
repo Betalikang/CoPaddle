@@ -84,7 +84,11 @@ export default function SkillCardPage({ params }: { params: Promise<{ id: string
           selfNote: selfNote.trim() || undefined
         }
       });
-      setMessage({ ok: true, text: '已保存。分组与分工都会参考这份技能卡。' });
+      // 如实表述：分组只读七维自评；可用时间与自述目前没有任何代码读取
+      setMessage({
+        ok: true,
+        text: '已保存。分组时会参考你的能力自评（技能覆盖度）；可用时间与自述目前只作记录。'
+      });
     } catch (err) {
       // 失败原因（403 / 校验不通过 / 服务端 5xx / 断网）由 describeApiError 统一给出，
       // 此前用裸 fetch + (await res.json()).error，响应不是 JSON 时会在解析处抛，
@@ -123,7 +127,7 @@ export default function SkillCardPage({ params }: { params: Promise<{ id: string
     <PageShell
       title="我的技能卡"
       breadcrumbs={crumbs}
-      description="七维能力自评 + 可用时间 + 自述。分组互补与任务分工都会参考这份卡。"
+      description="七维能力自评会用于分组（技能覆盖度）；可用时间与自述目前只作记录，不参与分组与分工。"
     >
       <Panel bodyClassName="p-0" className="overflow-hidden">
         <div className="border-b px-4 py-4">
@@ -154,7 +158,10 @@ export default function SkillCardPage({ params }: { params: Promise<{ id: string
         </div>
 
         <div className="border-b px-4 py-4">
-          <h2 className="text-sm font-medium">可用时间</h2>
+          <h2 className="text-sm font-medium">
+            可用时间
+            <span className="ml-2 text-xs font-normal text-muted-foreground">仅记录，暂不参与分组</span>
+          </h2>
           <p className="mt-0.5 text-xs text-muted-foreground">
             每行一段：星期几（mon–sun）+ 时间段，可写多段。
           </p>
@@ -168,16 +175,19 @@ export default function SkillCardPage({ params }: { params: Promise<{ id: string
         </div>
 
         <div className="px-4 py-4">
-          <h2 className="text-sm font-medium">自述</h2>
+          <h2 className="text-sm font-medium">
+            自述
+            <span className="ml-2 text-xs font-normal text-muted-foreground">仅记录，暂不参与分组</span>
+          </h2>
           <p className="mt-0.5 text-xs text-muted-foreground">
-            想做的角色、想避开的合作对象（回避需教师审核后生效）。
+            想做的角色、其他想法。系统目前不会据此安排或回避搭档——确有需要请直接告诉老师。
           </p>
           <Textarea
             className="mt-3"
             rows={3}
             value={selfNote}
             onChange={(e) => setSelfNote(e.target.value)}
-            placeholder="如：想做后端与数据；希望不要和上学期同组的人再合作。"
+            placeholder="如：想做后端与数据。"
           />
         </div>
 

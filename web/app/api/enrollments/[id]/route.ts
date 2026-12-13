@@ -1,10 +1,19 @@
 import { NextResponse } from 'next/server';
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, inArray, isNull } from 'drizzle-orm';
 import { z } from 'zod';
 import { assertCourseRole } from '@/lib/auth/course-access';
 import { db } from '@/lib/db/drizzle';
-import { classes, courseMemberships, groupMembers, groups } from '@/lib/db/schema';
+import {
+  classes,
+  courseMemberships,
+  groupMembers,
+  groups,
+  taskAssignments,
+  tasks,
+  users
+} from '@/lib/db/schema';
 import type { CourseRole } from '@/lib/db/schema';
+import { groupCoursePath, notify } from '@/lib/services/notifications';
 import { courseRoleSchema } from '@/lib/validation/courses';
 import { parseId } from '@/lib/api/params';
 
@@ -101,6 +110,14 @@ export async function PATCH(request: Request, { params }: Params) {
 
   const roleChanged = next.role !== undefined && next.role !== existing.role;
 
+  // 标退课的连带处理：退课的学生不能再占着小组的位置。
+  // 已成立的小组没有任何「移除成员」的接口——这里不处理的话，教师标完退课之后
+  // 没有任何办法把 TA 从组里弄出去，只能解散重组。
+  const dropping = next.status === 'dropped' && existing.status !== 'dropped';
+  if (dropping) {
+    await leaveGroupsOnDrop(existing);
+  }
+
   if (roleChanged) {
     if (next.role === 'captain') {
       await promoteToCaptain(existing);
@@ -179,4 +196,86 @@ async function demoteCaptain(m: typeof courseMemberships.$inferSelect) {
     .update(groups)
     .set({ captainId: null })
     .where(and(eq(groups.courseId, m.courseId), eq(groups.captainId, m.userId)));
+}
+
+/**
+ * 退课的学生退出本课程的全部小组（优化方案 H1：名单成员不能标退课）。
+ *
+ * 1. 组员记录标记离开（保留历史，不删行）；
+ * 2. 如果是队长，该组失去队长（与「取消队长」同一口径）；
+ * 3. 撤回指派给该学生的任务——退课的人做不了，这些任务需要有人接手；
+ * 4. 通知各队队长去重新指派。
+ * 恢复（dropped → active）不会自动回到小组：那需要重新分组，界面上会说明。
+ */
+async function leaveGroupsOnDrop(m: typeof courseMemberships.$inferSelect) {
+  const rows = await activeGroupRows(m.userId, m.courseId);
+  if (rows.length === 0) return;
+  const groupIds = rows.map((r) => r.groupId);
+
+  await db
+    .update(groupMembers)
+    .set({ leftAt: new Date() })
+    .where(
+      and(
+        inArray(groupMembers.groupId, groupIds),
+        eq(groupMembers.userId, m.userId),
+        isNull(groupMembers.leftAt)
+      )
+    );
+
+  await db
+    .update(groups)
+    .set({ captainId: null })
+    .where(and(eq(groups.courseId, m.courseId), eq(groups.captainId, m.userId)));
+
+  const assigned = await db
+    .select({ taskId: taskAssignments.taskId })
+    .from(taskAssignments)
+    .innerJoin(tasks, eq(tasks.id, taskAssignments.taskId))
+    .where(
+      and(
+        inArray(tasks.groupId, groupIds),
+        eq(taskAssignments.userId, m.userId),
+        isNull(tasks.deletedAt)
+      )
+    );
+  // 同一个学生在一个任务上可能有多条指派记录（主责 / 协作），按任务去重
+  const taskIds = [...new Set(assigned.map((a) => a.taskId))];
+  if (taskIds.length > 0) {
+    await db
+      .delete(taskAssignments)
+      .where(
+        and(inArray(taskAssignments.taskId, taskIds), eq(taskAssignments.userId, m.userId))
+      );
+  }
+
+  // 通知队长：通知失败不应让退课看起来失败
+  try {
+    const [student] = await db
+      .select({ name: users.name, studentNo: users.studentNo })
+      .from(users)
+      .where(eq(users.id, m.userId))
+      .limit(1);
+    const who = student?.name ?? student?.studentNo ?? '一名成员';
+    const withCaptains = await db
+      .select({ id: groups.id, captainId: groups.captainId })
+      .from(groups)
+      .where(inArray(groups.id, groupIds));
+    for (const g of withCaptains) {
+      if (!g.captainId || g.captainId === m.userId) continue;
+      await notify([g.captainId], {
+        type: 'member_left',
+        title: '组成员退课，有任务需要重新指派',
+        body:
+          taskIds.length > 0
+            ? `${who} 已退课并退出小组，原来指派给 TA 的 ${taskIds.length} 个任务现在没有负责人。`
+            : `${who} 已退课并退出小组。`,
+        link: await groupCoursePath(g.id, '/tasks'),
+        groupId: g.id,
+        priority: 'normal'
+      });
+    }
+  } catch (err) {
+    console.error('退课通知失败', m.userId, err);
+  }
 }

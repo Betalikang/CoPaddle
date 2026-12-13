@@ -14,11 +14,18 @@ import {
   peerReviews,
   taskAssignments,
   taskStatusEvents,
-  tasks
+  tasks,
+  users
 } from '../db/schema';
 import { AlgoServiceError, callAlgo } from '@/lib/algo/client';
+import {
+  decideRecompute,
+  RecomputeGuardError,
+  type RecomputeActorRole
+} from '@/lib/contribution-recompute';
+import { APPEAL_HANDLED_TITLE, APPEAL_PENDING_STATUSES } from '@/lib/contribution-appeal';
 import { getPeerReviewDetails } from './peer-reviews';
-import { logAudit, notify } from './notifications';
+import { courseTeacherId, groupCoursePath, logAudit, notify } from './notifications';
 
 /** algo /internal/attribution/compute 的响应类型。 */
 type AlgoAttributionResponse = {
@@ -53,6 +60,52 @@ function clampPercentRange(low: number, high: number, point: number): { low: num
 }
 
 /**
+ * 当前账本这一批快照上的教师终审概况。
+ *
+ * 「能不能重算」的规则本身在 lib/contribution-recompute（纯函数、可离线测）；
+ * 这里只负责把事实取出来交给它。
+ */
+export async function getLedgerReviewState(groupId: number): Promise<{
+  reviewed: number;
+  locked: number;
+}> {
+  const [latest] = await db
+    .select({ snapshotAt: contributionSnapshots.snapshotAt })
+    .from(contributionSnapshots)
+    .where(eq(contributionSnapshots.groupId, groupId))
+    .orderBy(desc(contributionSnapshots.snapshotAt))
+    .limit(1);
+  if (!latest) return { reviewed: 0, locked: 0 };
+
+  // 「同一批」= 本组 + 同一个 snapshotAt（与 getGroupLedger / lockGroupSnapshots 同口径）
+  const snaps = await db
+    .select({ id: contributionSnapshots.id })
+    .from(contributionSnapshots)
+    .where(
+      and(
+        eq(contributionSnapshots.groupId, groupId),
+        eq(contributionSnapshots.snapshotAt, latest.snapshotAt)
+      )
+    );
+  if (snaps.length === 0) return { reviewed: 0, locked: 0 };
+
+  const reviews = await db
+    .select({ isLocked: attributionReviews.isLocked })
+    .from(attributionReviews)
+    .where(inArray(attributionReviews.snapshotId, snaps.map((s) => s.id)));
+  const locked = reviews.filter((r) => r.isLocked).length;
+  return { reviewed: reviews.length, locked };
+}
+
+/** computeGroupContributions 的调用方守卫：由接口按登录角色传入，脚本不传。 */
+export type RecomputeGuard = {
+  actorRole?: RecomputeActorRole;
+  actorId?: number;
+  /** 已锁定的组：教师显式确认后才允许重算 */
+  force?: boolean;
+};
+
+/**
  * 计算并落库全组贡献快照（规格书 B-14 / S4.7）。
  *
  * 三类证据全部由系统沉淀数据汇总（不用大模型）：
@@ -61,9 +114,34 @@ function clampPercentRange(low: number, high: number, point: number): { low: num
  *  C 同伴   → peer_reviews（域⑨，S6 期接入；当前为空 → peer_missing 路径）
  * 每条证据落 evidence_items——这是「可下钻」的实现。
  */
-export async function computeGroupContributions(groupId: number) {
+export async function computeGroupContributions(
+  groupId: number,
+  guard: RecomputeGuard = {}
+) {
   const [group] = await db.select().from(groups).where(eq(groups.id, groupId)).limit(1);
   if (!group) throw new Error('小组不存在');
+
+  // 重新计算会让旧快照上的终审调整与锁定从账本消失（账本只取最新一批），
+  // 所以先看这一批上有没有教师的终审结果。只对传了角色的调用方生效：
+  // 演示数据重置、冒烟与压测脚本直接调用，保持原行为。
+  let clearedReviews = 0;
+  let clearedLocks = 0;
+  if (guard.actorRole) {
+    const decision = decideRecompute(await getLedgerReviewState(groupId), {
+      actorRole: guard.actorRole,
+      force: guard.force
+    });
+    if (!decision.ok) {
+      throw new RecomputeGuardError(
+        decision.code,
+        decision.message,
+        decision.locked,
+        decision.reviewed
+      );
+    }
+    clearedReviews = decision.clearedReviews;
+    clearedLocks = decision.clearedLocks;
+  }
 
   const members = await db
     .select({ userId: groupMembers.userId })
@@ -234,7 +312,7 @@ export async function computeGroupContributions(groupId: number) {
   }
 
   // ---- 落库：snapshots + evidence_items ----
-  return db.transaction(async (tx) => {
+  const outcome = await db.transaction(async (tx) => {
     const now = new Date();
     const snapshotIds = new Map<number, number>();
 
@@ -299,6 +377,20 @@ export async function computeGroupContributions(groupId: number) {
 
     return { snapshotCount: result.members.length, peerMissing: result.peer_missing };
   });
+
+  // 教师确认后重算：旧快照上的终审随之从账本消失，属于必须留痕的终审类操作
+  if (guard.actorId && clearedReviews > 0) {
+    await logAudit({
+      actorId: guard.actorId,
+      actorRole: guard.actorRole,
+      // 有锁定被清掉时沿用原来的动作名（审计流水里已有的行用的就是它）
+      action: clearedLocks > 0 ? 'attribution_recompute_locked' : 'attribution_recompute_reviewed',
+      targetType: 'group',
+      targetId: groupId,
+      after: { clearedReviews, clearedLocks }
+    });
+  }
+  return outcome;
 }
 
 /** 快照所属课程 id（API 层课程归属鉴权用）。 */
@@ -344,6 +436,21 @@ export async function getGroupLedger(groupId: number) {
     .from(groupMembers)
     .where(eq(groupMembers.groupId, groupId));
 
+  // 这一批快照上的申诉：账本行要能显示「我申诉了吗、处理到哪一步」。
+  // 同一条快照可能有历史申诉，取最新的一条。
+  const appealRows =
+    rows.length === 0
+      ? []
+      : await db
+          .select()
+          .from(attributionAppeals)
+          .where(inArray(attributionAppeals.snapshotId, rows.map((r) => r.snapshot.id)))
+          .orderBy(desc(attributionAppeals.createdAt));
+  const latestAppeal = new Map<number, (typeof appealRows)[number]>();
+  for (const a of appealRows) {
+    if (!latestAppeal.has(a.snapshotId)) latestAppeal.set(a.snapshotId, a);
+  }
+
   return {
     snapshotAt: latest.snapshotAt,
     memberCount: members.length,
@@ -356,6 +463,7 @@ export async function getGroupLedger(groupId: number) {
       fairShareRatio: Number(r.snapshot.fairShareRatio),
       warning: r.snapshot.warning,
       review: r.review ?? null,
+      appeal: latestAppeal.get(r.snapshot.id) ?? null,
       snapshotId: r.snapshot.id
     }))
   };
@@ -404,6 +512,20 @@ export async function getSnapshotEvidence(snapshotId: number) {
     }
   }
 
+  // 涉及到的用户 id（段落作者 / 互评人）：证据界面显示姓名，不显示「#用户编号」（H3）
+  const userIds = new Set<number>();
+  for (const s of segmentMap.values()) userIds.add(s.authorId);
+  for (const p of peerMap.values()) userIds.add(p.reviewerId);
+  const nameMap = new Map<number, string | null>();
+  if (userIds.size) {
+    const rows = await db
+      .select({ id: users.id, name: users.name })
+      .from(users)
+      .where(inArray(users.id, [...userIds]));
+    for (const u of rows) nameMap.set(u.id, u.name);
+  }
+  const nameOf = (uid: number) => nameMap.get(uid) ?? `用户 ${uid}`;
+
   return {
     snapshot,
     items: items.map((i) => ({
@@ -415,7 +537,14 @@ export async function getSnapshotEvidence(snapshotId: number) {
       note: i.note,
       segment: i.refId ? segmentMap.get(i.refId) ?? null : null,
       task: i.refId ? taskMap.get(i.refId) ?? null : null,
-      peerReview: i.refId ? peerMap.get(i.refId) ?? null : null
+      peerReview: i.refId ? peerMap.get(i.refId) ?? null : null,
+      // 冗余出姓名，页面不用再查
+      authorName: i.refId && (i.refType === 'segment' || i.refType === 'segment_revise')
+        ? nameOf(segmentMap.get(i.refId)?.authorId ?? 0)
+        : null,
+      reviewerName: i.refId && i.refType === 'peer_review'
+        ? nameOf(peerMap.get(i.refId)?.reviewerId ?? 0)
+        : null
     }))
   };
 }
@@ -499,7 +628,7 @@ export async function reviewSnapshot(
       type: 'review_done',
       title: existing ? '教师更新了你的贡献终审' : '教师已完成你的贡献终审',
       body: '请查看贡献账本中的终审区间与评语。',
-      link: `/dashboard/contributions`,
+      link: await groupCoursePath(snap.groupId, '/contributions'),
       groupId: snap.groupId,
       priority: 'normal'
     });
@@ -567,6 +696,20 @@ export async function submitAppeal(
   if (!snap) throw new Error('账本不存在');
   if (snap.userId !== appellantId) throw new Error('只能对自己的账本申诉');
 
+  // 同一条账本同时只挂一条待处理的申诉：否则学生可以连点出好几条，
+  // 教师的处理列表里同一个人占一排，账本上也说不清显示哪一条。
+  const [pending] = await db
+    .select({ id: attributionAppeals.id })
+    .from(attributionAppeals)
+    .where(
+      and(
+        eq(attributionAppeals.snapshotId, snapshotId),
+        inArray(attributionAppeals.status, [...APPEAL_PENDING_STATUSES])
+      )
+    )
+    .limit(1);
+  if (pending) throw new Error('这条账本已有待处理的申诉，请等教师处理后再提交');
+
   const [appeal] = await db
     .insert(attributionAppeals)
     .values({
@@ -576,6 +719,32 @@ export async function submitAppeal(
       evidenceText: input.evidenceText ?? null
     })
     .returning();
+  // 理论不可达（刚插入），仅满足 noUncheckedIndexedAccess
+  if (!appeal) throw new Error('申诉提交失败');
+
+  // 通知授课教师：此前提交之后没有任何通知，教师只能靠自己打开账本页才发现有人申诉。
+  // 通知失败不应让学生的提交看起来失败，所以这一段单独兜底。
+  try {
+    const courseId = await getSnapshotCourseId(snapshotId);
+    const [appellant] = await db
+      .select({ name: users.name })
+      .from(users)
+      .where(eq(users.id, appellantId))
+      .limit(1);
+    const teacherId = courseId === null ? null : await courseTeacherId(courseId);
+    if (teacherId) {
+      await notify([teacherId], {
+        type: 'appeal_submitted',
+        title: '有学生对贡献区间提出申诉',
+        body: `${appellant?.name ?? '一名组成员'}：${input.reason}`,
+        link: await groupCoursePath(snap.groupId, '/contributions'),
+        groupId: snap.groupId,
+        priority: 'normal'
+      });
+    }
+  } catch (err) {
+    console.error('申诉提交通知失败', snapshotId, err);
+  }
   return appeal;
 }
 
@@ -585,6 +754,12 @@ export async function handleAppeal(
   handlerId: number,
   input: { status: 'accepted' | 'rejected' | 'partially_accepted' | 'reviewing'; resultNote: string }
 ) {
+  const [before] = await db
+    .select({ status: attributionAppeals.status })
+    .from(attributionAppeals)
+    .where(eq(attributionAppeals.id, appealId))
+    .limit(1);
+
   const [appeal] = await db
     .update(attributionAppeals)
     .set({
@@ -595,5 +770,42 @@ export async function handleAppeal(
     })
     .where(eq(attributionAppeals.id, appealId))
     .returning();
+  // 理论不可达（路由已确认申诉存在），仅满足 noUncheckedIndexedAccess
+  if (!appeal) throw new Error('申诉不存在');
+
+  // 处理结果必须送达学生：此前处理之后没有任何通知，申诉提交出去就是石沉大海，
+  // 学生也没有别的地方能查到进展。
+  const [snap] = await db
+    .select({ groupId: contributionSnapshots.groupId })
+    .from(contributionSnapshots)
+    .where(eq(contributionSnapshots.id, appeal.snapshotId))
+    .limit(1);
+  if (snap) {
+    const title = APPEAL_HANDLED_TITLE[input.status];
+    if (title) {
+      await notify([appeal.appellantId], {
+        type: 'appeal_handled',
+        title,
+        body:
+          input.status === 'reviewing'
+            ? '可以稍后回到贡献账本查看处理意见。'
+            : `处理意见：${input.resultNote}`,
+        link: await groupCoursePath(snap.groupId, '/contributions'),
+        groupId: snap.groupId,
+        priority: 'normal'
+      });
+    }
+  }
+
+  // 改分属于必审操作：保留改前状态与处理意见
+  await logAudit({
+    actorId: handlerId,
+    actorRole: 'teacher',
+    action: 'appeal_handle',
+    targetType: 'attribution_appeal',
+    targetId: appealId,
+    before: { status: before?.status ?? null },
+    after: { status: appeal.status, resultNote: appeal.resultNote }
+  });
   return appeal;
 }

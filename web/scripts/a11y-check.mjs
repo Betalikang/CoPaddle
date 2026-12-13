@@ -211,14 +211,15 @@ async function main() {
       await trigger.click();
       await page.waitForTimeout(400);
       // 用精确名称定位：抽屉里课程名本身也可能含「任务」二字，正则匹配会点到课程首页链接
-      const navLink = page.getByRole('dialog').getByRole('link', { name: '任务与契约', exact: true }).first();
+      // （H4 命名统一后导航与页面标题一致，条目名是「任务与依赖」）
+      const navLink = page.getByRole('dialog').getByRole('link', { name: '任务与依赖', exact: true }).first();
       if (await navLink.count()) {
         await navLink.click();
         await page.waitForTimeout(1500);
         const url = page.url().replace(BASE, '');
         log('抽屉内导航可跳转且抽屉自动收起', url.includes('/tasks') && (await page.getByRole('dialog').count()) === 0, url);
       } else {
-        log('抽屉内能找到「任务与契约」导航链接', false);
+        log('抽屉内能找到「任务与依赖」导航链接', false);
       }
     }
     await ctx.close();

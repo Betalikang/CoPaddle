@@ -779,7 +779,8 @@ export async function listGroups(courseId: number, classId?: number | null) {
       duty: groupMembers.duty,
       name: users.name,
       studentNo: users.studentNo,
-      className: classes.name
+      className: classes.name,
+      skills: skillCards.skills
     })
     .from(groupMembers)
     .innerJoin(users, eq(groupMembers.userId, users.id))
@@ -791,6 +792,11 @@ export async function listGroups(courseId: number, classId?: number | null) {
       )
     )
     .leftJoin(classes, eq(courseMemberships.classId, classes.id))
+    // 技能卡七维自评：分组工作台要按卡片显示技能摘要（H3）。只对本课程的卡取值。
+    .leftJoin(
+      skillCards,
+      and(eq(skillCards.courseId, courseId), eq(skillCards.userId, users.id))
+    )
     .where(isNull(groupMembers.leftAt));
 
   return groupRows.map((g) => ({
@@ -802,7 +808,8 @@ export async function listGroups(courseId: number, classId?: number | null) {
         name: m.name,
         studentNo: m.studentNo,
         duty: m.duty,
-        className: m.className
+        className: m.className,
+        skills: m.skills ?? null
       }))
   }));
 }

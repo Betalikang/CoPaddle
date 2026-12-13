@@ -41,8 +41,8 @@ import {
  *   5) 依赖成环的任务单独排到末端并给出提示，不再静默混进第 0 层。
  * ------------------------------------------------------------------------- */
 
-const DAG_NODE_W = 210;
-const DAG_NODE_H = 64;
+const DAG_NODE_W = 214;
+const DAG_NODE_H = 68;
 const DAG_PITCH_X = DAG_NODE_W + 36;
 const DAG_PITCH_Y = DAG_NODE_H + 22;
 
@@ -65,7 +65,7 @@ const DagTaskNode = memo(function DagTaskNode({ data }: NodeProps<DagNodeData>) 
   return (
     <div
       title={full}
-      className="flex h-[64px] w-[210px] flex-col justify-center gap-0.5 rounded-lg border-2 bg-card px-2.5 py-1.5 text-left"
+      className="flex h-[68px] w-[214px] flex-col justify-center gap-0.5 rounded-lg border-2 bg-card px-2.5 py-1.5 text-left"
       style={{
         borderColor: color,
         /*
@@ -93,23 +93,25 @@ const DagTaskNode = memo(function DagTaskNode({ data }: NodeProps<DagNodeData>) 
       />
       <div className="flex items-center gap-1">
         <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: color }} />
-        <span className="font-mono text-[10px] font-semibold text-muted-foreground">{data.code}</span>
+        {/* 11px 是节点内的可读下限：10px 中文在 fitView 缩放后（最低 0.515x）
+            会糊成灰点；节点宽度按最长 code+标签富余过，11px 放得下 */}
+        <span className="font-mono text-[11px] font-semibold text-muted-foreground">{data.code}</span>
         {data.critical && (
-          <span className="rounded bg-danger/10 px-1.5 text-[10px] font-medium text-danger">
+          <span className="rounded bg-danger/10 px-1 text-[11px] font-medium text-danger">
             关键
           </span>
         )}
         {data.overdue && (
-          <span className="rounded bg-warning/10 px-1.5 text-[10px] font-medium text-warning">
+          <span className="rounded bg-warning/10 px-1 text-[11px] font-medium text-warning">
             逾期
           </span>
         )}
-        <span className="ml-auto shrink-0 text-[10px] tabular-nums text-muted-foreground">
+        <span className="ml-auto shrink-0 text-[11px] tabular-nums text-muted-foreground">
           {data.hours}h
         </span>
       </div>
       <div className="truncate text-[12px] font-medium leading-4 text-foreground">{data.title}</div>
-      <div className="truncate text-[10px] leading-3 text-muted-foreground">
+      <div className="truncate text-[11px] leading-4 text-muted-foreground">
         {STATUS_LABEL[data.status] ?? data.status}
         {data.lead ? ` · ${data.lead}` : ''}
       </div>

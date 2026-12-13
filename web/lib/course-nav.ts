@@ -70,8 +70,8 @@ export function courseNavGroups(courseId: string | number, role: string): Course
         },
         {
           href: `${base}/settings`,
-          label: '分组策略',
-          desc: '组数规模、四维权重、证据权重',
+          label: '分组策略与权重',
+          desc: '课程信息与状态、组数规模、跨班、权重',
           icon: Settings,
           roles: TEACHER_SIDE
         },
@@ -102,7 +102,7 @@ export function courseNavGroups(courseId: string | number, role: string): Course
       items: [
         {
           href: `${base}/tasks`,
-          label: '任务与契约',
+          label: '任务与依赖',
           desc: '任务 DAG、分工指派、协作契约',
           icon: ListChecks
         },
@@ -115,7 +115,7 @@ export function courseNavGroups(courseId: string | number, role: string): Course
         },
         {
           href: `${base}/artifacts`,
-          label: '交付物',
+          label: '交付物与溯源',
           desc: '分段撰写、diff 归属、汇编终稿',
           icon: FileText
         }
@@ -158,7 +158,7 @@ export function courseNavGroups(courseId: string | number, role: string): Course
         },
         {
           href: `${base}/reviews`,
-          label: '互评轮次',
+          label: '同伴互评',
           desc: '轮次管理、完成率、异常检测',
           icon: ClipboardCheck,
           roles: TEACHER_SIDE

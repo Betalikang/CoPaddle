@@ -20,7 +20,8 @@ import {
   DialogTrigger
 } from '@/components/ui/dialog';
 import { QueryError } from '@/components/query-state';
-import { swrFetcher } from '@/lib/api/client';
+import { apiSend, describeApiError, swrFetcher } from '@/lib/api/client';
+import { REVIEW_ROUND_STATUS_LABEL as STATUS_LABEL } from '@/lib/labels';
 
 type Round = {
   id: number;
@@ -36,13 +37,6 @@ type RoundAction = 'open' | 'close' | 'publish';
 
 /** 单一在途动作（轮次 + 动作名），用于禁用按钮，避免双击重复发请求。 */
 type PendingAction = { roundId: number; action: RoundAction } | null;
-
-const STATUS_LABEL: Record<string, string> = {
-  scheduled: '未开始',
-  open: '开放中',
-  closed: '已关闭',
-  published: '已发布'
-};
 
 const DEFAULT_DIMS = [
   { key: '贡献', label: '工作贡献' },
@@ -73,22 +67,15 @@ function ReviewsBody({ params }: { params: Promise<{ id: string }> }) {
     setCreating(true);
     setActionError('');
     try {
-      const res = await fetch(`/api/courses/${id}/review-rounds`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: name.trim(), dimensions: DEFAULT_DIMS, isAnonymous: true })
+      await apiSend(`/api/courses/${id}/review-rounds`, {
+        body: { name: name.trim(), dimensions: DEFAULT_DIMS, isAnonymous: true }
       });
-      // 建轮次失败（重名 / 已有进行中的轮次 / 权限）此前被静默吞掉，输入框照样清空，
-      // 看起来像建成功了。这里保留用户输入并把服务端原因显示出来。
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({ error: null }));
-        setActionError(body?.error ?? `新建轮次失败（HTTP ${res.status}）`);
-        return;
-      }
       setName('');
       await mutate();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : '网络错误，请重试');
+      // 建轮次失败（重名 / 已有进行中的轮次 / 权限）此前被静默吞掉，输入框照样清空，
+      // 看起来像建成功了。这里保留用户输入并把服务端原因显示出来。
+      setActionError(describeApiError(err));
     } finally {
       setCreating(false);
     }
@@ -100,16 +87,11 @@ function ReviewsBody({ params }: { params: Promise<{ id: string }> }) {
     setPending({ roundId, action });
     setActionError('');
     try {
-      const res = await fetch(`/api/review-rounds/${roundId}/${action}`, { method: 'POST' });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({ error: '响应不是 JSON' }));
-        // 403/409 之类此前被静默吞掉，这里把服务端原因显示出来
-        setActionError(body.error ?? `操作失败（HTTP ${res.status}）`);
-        return;
-      }
+      await apiSend(`/api/review-rounds/${roundId}/${action}`, { method: 'POST' });
       await mutate();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : '网络错误，请重试');
+      // 403/409 之类此前被静默吞掉，这里把服务端原因显示出来
+      setActionError(describeApiError(err));
     } finally {
       setPending(null);
     }
@@ -214,7 +196,8 @@ function ReviewsBody({ params }: { params: Promise<{ id: string }> }) {
         )}
 
         <p className="text-xs text-muted-foreground">
-          异常检测（互刷高分/极端低分/单一来源/未响应）只提示不自动改分；教师可据此决定是否排除某些评价。
+          异常检测（互刷高分/极端低分/单一来源/未响应）只提示不自动改分。
+          系统目前不能直接排除某一条评价：结果与排名按全部已提交的评价计算，被标记为异常的评价请你在评分时自行斟酌。
         </p>
       </div>
     </PageShell>

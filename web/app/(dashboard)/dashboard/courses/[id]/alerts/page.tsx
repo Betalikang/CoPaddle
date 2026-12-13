@@ -2,7 +2,7 @@
 
 import { TeacherGate } from '@/components/course-role-gate';
 import useSWR from 'swr';
-import { use, useState } from 'react';
+import { use, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { RefreshCw, ShieldAlert } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -12,7 +12,7 @@ import { PageShell, Panel, Callout } from '@/components/page-shell';
 import { EmptyState } from '@/components/empty-state';
 import { QueryError } from '@/components/query-state';
 import { Pager, usePagination } from '@/components/ui/pager';
-import { swrFetcher } from '@/lib/api/client';
+import { apiSend, describeApiError, swrFetcher } from '@/lib/api/client';
 
 type GroupHealth = {
   groupId: number;
@@ -70,45 +70,69 @@ function AlertsBody({ params }: { params: Promise<{ id: string }> }) {
 
   // 批量重算的进度与结果：按钮 in-flight 期间禁用，结束后用状态色汇报成功/失败数
   const [computing, setComputing] = useState(false);
+  const computingRef = useRef(false);
+  /** 这次重算是不是打开页面时自动触发的那一次 */
+  const [autoRun, setAutoRun] = useState(false);
+  const autoStarted = useRef(false);
   const [progress, setProgress] = useState({ done: 0, total: 0 });
-  const [result, setResult] = useState<{ ok: number; failed: number; firstError: string } | null>(
-    null
-  );
+  const [result, setResult] = useState<{
+    ok: number;
+    failed: number;
+    firstError: string;
+    auto: boolean;
+  } | null>(null);
 
-  async function computeAll() {
-    if (computing) return;
+  /**
+   * 逐组重算。不传 target 时算全班；自动那次只算不新鲜的组。
+   * 单个失败只计数、不中断整批，否则第 2 个组报错会让后面 N-2 个组静默不重算（审计 #53）。
+   */
+  async function computeAll(target: GroupHealth[] = groups, mode: 'manual' | 'auto' = 'manual') {
+    // setComputing 要等重渲染才生效：连点或自动与手动撞车时，靠 ref 保证同一时间只有一批
+    if (computingRef.current || target.length === 0) return;
+    computingRef.current = true;
     setComputing(true);
+    setAutoRun(mode === 'auto');
     setResult(null);
-    setProgress({ done: 0, total: groups.length });
+    setProgress({ done: 0, total: target.length });
     let ok = 0;
     let failed = 0;
     let firstError = '';
-    // 串行发：服务端要逐组算快照，并发没有收益。单个失败只计数、不中断整批，
-    // 否则第 2 个组报错会让后面 N-2 个组静默不重算（审计 #53）。
-    for (const g of groups) {
+    // 串行发：服务端要逐组算快照，并发没有收益。
+    for (const g of target) {
       try {
-        const res = await fetch(`/api/groups/${g.groupId}/health`, { method: 'POST' });
-        const body = (await res.json().catch(() => null)) as
-          | { snapshot?: unknown; error?: string }
-          | null;
-        if (res.ok && body?.snapshot) {
+        const body = await apiSend<{ snapshot?: unknown }>(`/api/groups/${g.groupId}/health`, {
+          method: 'POST'
+        });
+        if (body?.snapshot) {
           ok += 1;
         } else {
           failed += 1;
-          if (!firstError) {
-            firstError = `${g.name}：${body?.error ?? `请求失败（HTTP ${res.status}）`}`;
-          }
+          if (!firstError) firstError = `${g.name}：服务端没有返回快照`;
         }
-      } catch {
+      } catch (err) {
         failed += 1;
-        if (!firstError) firstError = `${g.name}：网络异常`;
+        if (!firstError) firstError = `${g.name}：${describeApiError(err)}`;
       }
       setProgress((p) => ({ ...p, done: p.done + 1 }));
     }
+    computingRef.current = false;
     setComputing(false);
-    setResult({ ok, failed, firstError });
+    setResult({ ok, failed, firstError, auto: mode === 'auto' });
     await mutate();
   }
+
+  // 最小自动调度：打开页面时把「不新鲜」的组（从未算过、或快照已过期）在后台重算一遍。
+  // 全站没有定时任务，健康度此前全靠手点，教师看到的多半是上次的旧快照。
+  // 不做定时器：只在有人来看的时候顺手刷新，而且只刷新确实需要刷新的那几个组。
+  useEffect(() => {
+    if (autoStarted.current || !data) return;
+    autoStarted.current = true;
+    const notFresh = (data.groups ?? []).filter(
+      (g) => g.freshness === 'stale' || g.freshness === 'missing'
+    );
+    if (notFresh.length > 0) void computeAll(notFresh, 'auto');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data]);
 
   if (isLoading) {
     return (
@@ -155,7 +179,10 @@ function AlertsBody({ params }: { params: Promise<{ id: string }> }) {
       ) : (
         <div className="space-y-4">
           {result && (
-            <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/30 px-4 py-2.5 text-sm">
+            <div
+              role={result.auto ? 'status' : undefined}
+              className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/30 px-4 py-2.5 text-sm"
+            >
               <Badge variant={result.failed === 0 ? 'default' : 'destructive'}>
                 {result.failed === 0 ? '全部成功' : '部分失败'}
               </Badge>
@@ -166,12 +193,15 @@ function AlertsBody({ params }: { params: Promise<{ id: string }> }) {
                     : 'text-warning'
                 }
               >
-                已重算 {result.ok} 个组
+                {result.auto
+                  ? `打开页面时已自动重算 ${result.ok} 个数据不新鲜的小组`
+                  : `已重算 ${result.ok} 个组`}
                 {result.failed > 0 ? `，${result.failed} 个失败` : '，无失败'}
               </span>
               {result.failed > 0 && result.firstError && (
                 <span className="text-xs text-muted-foreground">
                   首个失败：{result.firstError}
+                  {result.auto ? '；可点页头「重新计算全班健康度」再试' : ''}
                 </span>
               )}
             </div>

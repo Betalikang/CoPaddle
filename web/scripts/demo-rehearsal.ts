@@ -163,7 +163,8 @@ async function main() {
   // ============ 05 延期 → 预警 → 重规划（50s） ============
   await step('05 延期 → 健康度 → 冲突 → 重规划采纳', async () => {
     const cpTask = (await db.select().from(tasks).where(eq(tasks.groupId, groupId))).find((t) => t.onCriticalPath)!;
-    await changeTaskStatus(cpTask.id, captainId, { toStatus: 'blocked', note: '数据未到' });
+    // 队长身份：能改任意任务（规则见 lib/task-status.ts）
+    await changeTaskStatus(cpTask.id, captainId, { toStatus: 'blocked', note: '数据未到' }, { canManage: true, isLead: false, isReviewer: false });
 
     const health = await computeGroupHealth(groupId);
     check('健康度快照生成', health.snapshot.id > 0);

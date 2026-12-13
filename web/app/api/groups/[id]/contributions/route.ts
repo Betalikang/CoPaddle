@@ -6,6 +6,7 @@ import { db } from '@/lib/db/drizzle';
 import { groups } from '@/lib/db/schema';
 import { AlgoServiceError } from '@/lib/algo/client';
 import { computeGroupContributions, getGroupLedger } from '@/lib/services/contributions';
+import { RecomputeGuardError } from '@/lib/contribution-recompute';
 import { parseId } from '@/lib/api/params';
 
 type Params = { params: Promise<{ id: string }> };
@@ -42,8 +43,14 @@ export async function GET(_request: Request, { params }: Params) {
   return NextResponse.json(ledger ?? { snapshotAt: null, memberCount: 0, entries: [] });
 }
 
-/** 触发贡献计算（队长；提交终稿后也应自动触发，S6 期接定时任务）。 */
-export async function POST(_request: Request, { params }: Params) {
+/**
+ * 触发贡献计算（队长；提交终稿后也应自动触发，S6 期接定时任务）。
+ *
+ * 重算会让旧快照上的教师终审与锁定从账本消失，所以把登录角色交给服务层守卫：
+ * 队长不能重算已有教师终审的组（403）；这一批上有教师终审（不论是否锁定）的组，
+ * 要带 `force: true`（教师确认后）才能重算（409，带上 reviewed / locked 的真实条数）。
+ */
+export async function POST(request: Request, { params }: Params) {
   const { id } = await params;
   const groupId = parseId(id);
   if (groupId === null) {
@@ -60,10 +67,22 @@ export async function POST(_request: Request, { params }: Params) {
   const denied = await guardGroup(groupId, auth);
   if (denied) return denied;
 
+  const body = (await request.json().catch(() => null)) as { force?: boolean } | null;
+
   try {
-    const result = await computeGroupContributions(groupId);
+    const result = await computeGroupContributions(groupId, {
+      actorRole: auth.membership.role as 'teacher' | 'assistant' | 'captain',
+      actorId: auth.user.id,
+      force: body?.force === true
+    });
     return NextResponse.json(result, { status: 201 });
   } catch (err) {
+    if (err instanceof RecomputeGuardError) {
+      return NextResponse.json(
+        { error: err.message, code: err.code, locked: err.locked, reviewed: err.reviewed },
+        { status: err.code === 'TEACHER_ONLY' ? 403 : 409 }
+      );
+    }
     if (err instanceof AlgoServiceError) {
       return NextResponse.json({ error: `算法服务不可用：${err.message}` }, { status: 503 });
     }

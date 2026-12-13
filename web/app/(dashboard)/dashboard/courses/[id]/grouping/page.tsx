@@ -60,7 +60,14 @@ type Plan = {
   groups: number[][];
 };
 
-type Member = { userId: number; name: string | null; studentNo: string | null; className: string | null };
+type Member = {
+  userId: number;
+  name: string | null;
+  studentNo: string | null;
+  className: string | null;
+  /** 技能卡七维自评（分组求解的唯一输入）；没填过为 null */
+  skills?: Record<string, number> | null;
+};
 
 const DIMS = [
   { key: 'skill_cover', label: '技能覆盖', field: 'scoreSkillCover' },
@@ -68,6 +75,46 @@ const DIMS = [
   { key: 'balance', label: '组间均衡', field: 'scoreBalance' },
   { key: 'history_avoid', label: '历史规避', field: 'scoreHistoryAvoid' }
 ] as const;
+
+/** 技能卡七个维度里最突出的两项：教师微调时最想一眼看到的信息（H3）。 */
+function topSkills(member: Member | undefined): string[] {
+  const skills = member?.skills;
+  if (!skills) return [];
+  return Object.entries(skills)
+    .filter(([, v]) => typeof v === 'number' && v >= 3)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 2)
+    .map(([k]) => k);
+}
+
+/**
+ * 移动接口的响应里与「是否被拒」有关的字段。
+ *
+ * 服务端对不合法的移动**不返回非 2xx**：preview-move 返回 `{ ok: false, violations, ... }`，
+ * apply-move 返回 `{ ok: false, violations }`，状态码都是 200。apiSend 只看状态码，
+ * 所以这层判断必须留在页面里——漏掉它，违规移动会被当成成功（见 rejectedViolations）。
+ */
+type MoveOutcome = {
+  ok?: boolean;
+  violations?: { code?: string; message?: string }[];
+};
+
+/**
+ * 把一次「业务拒绝」（HTTP 200 + ok:false）转成可展示的违规条目。
+ *
+ * 提交 6a08d8b 把页面换成 apiSend 时，连同这里的 `ok:false` 判断一起删掉了，
+ * 于是硬约束违规被当成成功：applyRes.groups 为 undefined，分组列表在渲染期崩溃，
+ * 读屏还先听到了一句「已移动」。演示脚本 1:05「故意拖到超员」正好命中这一幕。
+ */
+function rejectedViolations(res: MoveOutcome, fallbackCode: string) {
+  const list = (res.violations ?? []).map((v) => ({
+    code: v.code ?? fallbackCode,
+    message: v.message ?? ''
+  }));
+  return list.length > 0
+    ? list
+    : [{ code: fallbackCode, message: '服务端拒绝了这次移动，但没有给出原因' }];
+}
 
 /**
  * 分组工作台（规格书 P-09，答辩杀手锏 1）：
@@ -160,6 +207,22 @@ function GroupingWorkbenchBody({ params }: { params: Promise<{ id: string }> }) 
     setGroupPage(1);
   }, [currentPlanId, setGroupPage]);
 
+  /**
+   * 求解中的秒表（与任务页 AI 拆解同一套做法）。求解可能要十几秒，
+   * 只给一句静态「求解中」分不清是卡死还是仍在跑。
+   */
+  const [solving, setSolving] = useState(false);
+  const [solveElapsed, setSolveElapsed] = useState(0);
+  useEffect(() => {
+    if (!solving) {
+      setSolveElapsed(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = setInterval(() => setSolveElapsed(Math.floor((Date.now() - startedAt) / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, [solving]);
+
   const [dragId, setDragId] = useState<number | null>(null);
   const [preview, setPreview] = useState<{
     deltas: Record<string, number>;
@@ -177,6 +240,17 @@ function GroupingWorkbenchBody({ params }: { params: Promise<{ id: string }> }) 
   const [violations, setViolations] = useState<{ code: string; message: string }[]>([]);
   const [busy, setBusy] = useState(false);
   const [selected, setSelected] = useState<number | null>(null);
+  /**
+   * 「改用交换」的待办。目标组已满（硬约束 H1）时直接移动会被拒；
+   * 人数不变的办法是与目标组里的某个人对调——各组满员时这是唯一还能微调的办法。
+   * 记下 {被移动的人, 所在组, 目标组}，等用户在目标组里点一个人，再走 swap
+   * （预演与落库和移动是同一套「200 + ok:false」契约）。
+   */
+  const [swapOffer, setSwapOffer] = useState<{
+    userId: number;
+    fromGroup: number;
+    toGroup: number;
+  } | null>(null);
 
   /**
    * 读屏播报区的内容（渲染成两个常驻 live region，见下方 sr-only 区块）。
@@ -222,6 +296,7 @@ function GroupingWorkbenchBody({ params }: { params: Promise<{ id: string }> }) 
     setLiveScores(null);
     setViolations([]);
     setSelected(null);
+    setSwapOffer(null);
   }
 
   /**
@@ -246,6 +321,9 @@ function GroupingWorkbenchBody({ params }: { params: Promise<{ id: string }> }) 
     };
   }, [liveScores, currentPlan]);
 
+  /** 「改为交换」提示里引用的服务端人数原因（H1）；没有就是空串，不替服务端编理由。 */
+  const h1Reasons = violations.filter((v) => v.code === 'H1').map((v) => v.message).join('；');
+
   /**
    * 一次移动的完整流程：preview（服务端权威）→ 合法则 apply → 刷新主得分面板。
    * 返回值只表示「卡片是不是真的动过」，调用方据此决定要不要清掉选中态。
@@ -262,12 +340,39 @@ function GroupingWorkbenchBody({ params }: { params: Promise<{ id: string }> }) 
     const toLabel = `第 ${toGroup + 1} 组`;
     setBusy(true);
     setPreview(null);
+    setSwapOffer(null);
     try {
-      const previewRes = await post<{
-        deltas?: Record<string, number>;
-        totalBefore?: number;
-        totalAfter?: number;
-      }>(`/api/grouping/plans/${currentPlan.id}/preview-move`, { userId, fromGroup, toGroup });
+      const previewRes = await post<
+        MoveOutcome & {
+          deltas?: Record<string, number>;
+          totalBefore?: number;
+          totalAfter?: number;
+        }
+      >(`/api/grouping/plans/${currentPlan.id}/preview-move`, { userId, fromGroup, toGroup });
+      if (previewRes.ok === false) {
+        // 预演没过就不调落库：这里不能走 catch，因为服务端返回的是 200
+        const previewViolations = rejectedViolations(previewRes, 'PREVIEW');
+        setViolations(previewViolations);
+        setPreview(null);
+        // 超员（H1）是「换人」能解决的那一种违规：给出改用交换的入口
+        const overCapacity = previewViolations.some((v) => v.code === 'H1');
+        if (overCapacity) {
+          setSwapOffer({ userId, fromGroup, toGroup });
+        }
+        announce(
+          `移动被拒绝：${who} 移到${toLabel}未生效。${previewViolations
+            .map((v) => v.message)
+            .filter(Boolean)
+            .join('；')}${
+            overCapacity ? `可以改为交换：点${toLabel}里的一名成员，与${who}对调。` : ''
+          }`,
+          'alert'
+        );
+        // 这一段没有 finally：漏掉这一句，页面会一直停在「忙碌」，还原 / 移至此处 /
+        // 交换入口全都禁用，只能刷新页面（演示里「故意拖到超员」正好走到这里）
+        setBusy(false);
+        return false;
+      }
       setViolations([]);
       setPreview({
         deltas: previewRes.deltas ?? {},
@@ -293,10 +398,29 @@ function GroupingWorkbenchBody({ params }: { params: Promise<{ id: string }> }) 
     }
 
     try {
-      const applyRes = await post<{ groups: number[][]; scores?: typeof liveScores }>(
-        `/api/grouping/plans/${currentPlan.id}/apply-move`,
-        { userId, fromGroup, toGroup }
-      );
+      const applyRes = await post<
+        MoveOutcome & { groups?: number[][]; scores?: typeof liveScores }
+      >(`/api/grouping/plans/${currentPlan.id}/apply-move`, { userId, fromGroup, toGroup });
+      if (applyRes.ok === false || !applyRes.groups) {
+        // 落库被拒同样是 200：卡片、分数都不动，并明确告知「未落库」
+        const applyViolations = rejectedViolations(applyRes, 'APPLY');
+        setViolations(applyViolations);
+        const overCapacity = applyViolations.some((v) => v.code === 'H1');
+        if (overCapacity) {
+          setSwapOffer({ userId, fromGroup, toGroup });
+        }
+        announce(
+          `移动被拒绝：${who} 移到${toLabel}没有落库，分组未改变。${applyViolations
+            .map((v) => v.message)
+            .filter(Boolean)
+            .join('；')}${
+            overCapacity ? `可以改为交换：点${toLabel}里的一名成员，与${who}对调。` : ''
+          }`,
+          'alert'
+        );
+        setPreview(null);
+        return false;
+      }
       setViolations([]);
       setLocal({ planId: currentPlan.id, value: applyRes.groups });
       // 落库成功才更新主面板——这是「分数与卡片同时变」的唯一时刻
@@ -315,6 +439,108 @@ function GroupingWorkbenchBody({ params }: { params: Promise<{ id: string }> }) 
       setViolations(applyViolations);
       announce(
         `移动被拒绝：${who} 移到${toLabel}没有落库，分组未改变。${applyViolations
+          .map((v) => v.message)
+          .filter(Boolean)
+          .join('；')}`,
+        'alert'
+      );
+      setPreview(null);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /**
+   * 与目标组里的某个人对调（优化方案 H1：成员互换没有界面，各组满员时无法微调）。
+   * swap 接口一直都在，但编辑的是选定前的方案快照、此前零调用。
+   * 流程与移动一致：先预演，通过了再落库；两步都可能返回「200 + ok:false」。
+   */
+  async function swapFlow(userB: number): Promise<boolean> {
+    if (!currentPlan || !swapOffer || userB === swapOffer.userId) return false;
+    const userA = swapOffer.userId;
+    const fromGroup = swapOffer.fromGroup;
+    const toGroup = swapOffer.toGroup;
+    const fromLabel = `第 ${fromGroup + 1} 组`;
+    const toLabel = `第 ${toGroup + 1} 组`;
+    const a = memberLabelText(userA);
+    const b = memberLabelText(userB);
+    setBusy(true);
+    setPreview(null);
+    setViolations([]);
+    try {
+      const previewRes = await post<
+        MoveOutcome & {
+          deltas?: Record<string, number>;
+          totalBefore?: number;
+          totalAfter?: number;
+        }
+      >(`/api/grouping/plans/${currentPlan.id}/preview-move`, { userA, userB });
+      if (previewRes.ok === false) {
+        // 这一对换不了（比如会把两个班混到一组）：保留「改用交换」，让用户换一个人试
+        const previewViolations = rejectedViolations(previewRes, 'PREVIEW');
+        setViolations(previewViolations);
+        announce(
+          `交换被拒绝：${a} 与 ${b} 没有交换。${previewViolations
+            .map((v) => v.message)
+            .filter(Boolean)
+            .join('；')}可以在${toLabel}里换一个人再试。`,
+          'alert'
+        );
+        return false;
+      }
+      setPreview({
+        deltas: previewRes.deltas ?? {},
+        totalBefore: previewRes.totalBefore ?? 0,
+        totalAfter: previewRes.totalAfter ?? 0
+      });
+    } catch (e) {
+      const previewViolations =
+        isApiError(e) && e.violations.length > 0
+          ? e.violations.map((v) => ({ code: v.code ?? 'PREVIEW', message: v.message ?? '' }))
+          : [{ code: 'PREVIEW', message: describeApiError(e) }];
+      setViolations(previewViolations);
+      announce(`交换被拒绝：${a} 与 ${b} 没有交换。${previewViolations.map((v) => v.message).filter(Boolean).join('；')}`, 'alert');
+      setBusy(false);
+      return false;
+    }
+
+    try {
+      const swapRes = await post<
+        MoveOutcome & { groups?: number[][]; scores?: typeof liveScores }
+      >(`/api/grouping/plans/${currentPlan.id}/swap`, { userA, userB });
+      if (swapRes.ok === false || !swapRes.groups) {
+        const swapViolations = rejectedViolations(swapRes, 'APPLY');
+        setViolations(swapViolations);
+        // 落库这一步被拒：保留「改用交换」，换一个人通常就能过
+        announce(
+          `交换被拒绝：${a} 与 ${b} 没有落库，分组未改变。${swapViolations
+            .map((v) => v.message)
+            .filter(Boolean)
+            .join('；')}可以在${toLabel}里换一个人再试。`,
+          'alert'
+        );
+        setPreview(null);
+        return false;
+      }
+      setViolations([]);
+      setLocal({ planId: currentPlan.id, value: swapRes.groups });
+      if (swapRes.scores) setLiveScores(swapRes.scores);
+      setSwapOffer(null);
+      setSelected(null);
+      announce(`已交换：${a} 与 ${b} 对调（${fromLabel} ↔ ${toLabel}）。`);
+      await mutate();
+      // 焦点交到目标组卡片上：被点的那个人已经不在那里了
+      groupRefs.current.get(toGroup)?.focus();
+      return true;
+    } catch (e) {
+      const swapViolations =
+        isApiError(e) && e.violations.length > 0
+          ? e.violations.map((v) => ({ code: v.code ?? 'APPLY', message: v.message ?? '' }))
+          : [{ code: 'APPLY', message: `${describeApiError(e)}（交换未落库）` }];
+      setViolations(swapViolations);
+      announce(
+        `交换被拒绝：${a} 与 ${b} 没有落库，分组未改变。${swapViolations
           .map((v) => v.message)
           .filter(Boolean)
           .join('；')}`,
@@ -361,6 +587,8 @@ function GroupingWorkbenchBody({ params }: { params: Promise<{ id: string }> }) 
    * 纯前端状态，不发请求，不需要 busy。
    */
   function selectMember(userId: number | null) {
+    // 改选别人就等于放弃这次交换
+    setSwapOffer(null);
     setSelected(userId);
     if (userId === null) {
       announce('已取消选中。');
@@ -369,6 +597,12 @@ function GroupingWorkbenchBody({ params }: { params: Promise<{ id: string }> }) 
     announce(
       `已选中 ${memberLabelText(userId)}。按 Tab 到目标组的「移至此处」按钮并回车完成移动，或再点它取消选中。`
     );
+  }
+
+  /** 「不换了」：收起交换入口。提示条是整块消失的，读屏需要一句话确认。 */
+  function cancelSwap() {
+    setSwapOffer(null);
+    announce('已取消交换。');
   }
 
   async function resetPlan() {
@@ -420,6 +654,7 @@ function GroupingWorkbenchBody({ params }: { params: Promise<{ id: string }> }) 
 
   async function rerun() {
     setBusy(true);
+    setSolving(true);
     try {
       await post(`/api/courses/${courseId}/grouping/run`);
       setActivePlanId(null);
@@ -436,6 +671,7 @@ function GroupingWorkbenchBody({ params }: { params: Promise<{ id: string }> }) 
       setViolations([{ code: 'RERUN', message }]);
       announce(`求解失败：${message}`, 'alert');
     } finally {
+      setSolving(false);
       setBusy(false);
     }
   }
@@ -526,7 +762,7 @@ function GroupingWorkbenchBody({ params }: { params: Promise<{ id: string }> }) 
             action={
               <Button disabled={busy} onClick={rerun}>
                 <Shuffle className="mr-1 h-4 w-4" />
-                {busy ? '求解中…' : '生成分组方案'}
+                {solving ? `求解中（已 ${solveElapsed} 秒）…` : '生成分组方案'}
               </Button>
             }
           />
@@ -566,7 +802,7 @@ function GroupingWorkbenchBody({ params }: { params: Promise<{ id: string }> }) 
         <>
           <Button variant="outline" size="sm" disabled={busy} onClick={rerun}>
             <Shuffle className="mr-1 h-4 w-4" />
-            重新求解
+            {solving ? `求解中（已 ${solveElapsed} 秒）…` : '重新求解'}
           </Button>
           <Button disabled={busy} onClick={selectCurrent}>
             选定此方案
@@ -604,15 +840,102 @@ function GroupingWorkbenchBody({ params }: { params: Promise<{ id: string }> }) 
         )}
 
         {violations.length > 0 && (
-          <Callout tone="danger" title="硬约束违规（已拒绝）">
+          <Callout tone="danger" title="刚才的操作被拒绝">
             <ul className="space-y-1">
               {violations.map((v, i) => (
-                <li key={i}>
-                  [{v.code}] {v.message}
-                </li>
+                <li key={i}>{v.message || `服务端拒绝了这次操作（${v.code}），但没有给出原因`}</li>
               ))}
             </ul>
+            <p className="mt-1 text-xs opacity-80">出问题的分组已在卡片上标出。</p>
           </Callout>
+        )}
+
+        {/*
+          人数约束（H1）不允许直接移动：可能是目标组会超员，也可能是原组会少于下限——
+          两种情况交换都走得通（各组人数不变）。原因照抄服务端的原话，不替它猜是哪一种。
+        */}
+        {swapOffer && (
+          <Callout tone="warn" title="直接移动会违反人数约束，可以改为交换">
+            {h1Reasons && `${h1Reasons}。`}
+            交换不改变各组的人数：点第 {swapOffer.toGroup + 1} 组里的一名成员，让 TA 与
+            {memberLabelText(swapOffer.userId)}对调。
+            <div className="mt-2">
+              <Button size="sm" variant="outline" onClick={cancelSwap}>
+                不换了
+              </Button>
+            </div>
+          </Callout>
+        )}
+
+        {/*
+          三方案并排对比（H3）：Tab 只露出总分，教师想比较「哪套方案弱连接更好」
+          就得逐个点开记在脑子里。一张表摆在一起，还在当前方案的维度上标出最优。
+        */}
+        {plans.length > 1 && (
+          <Panel title="三套方案对比" hint="当前选中的方案在每一维上是不是最优，一眼可查">
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[480px] text-sm">
+                <caption className="sr-only">各候选方案的四维得分与总分对比</caption>
+                <thead>
+                  <tr className="text-left text-xs text-muted-foreground">
+                    <th scope="col" className="py-1.5 pr-3 font-normal">方案</th>
+                    {DIMS.map((d) => (
+                      <th scope="col" key={d.key} className="py-1.5 pr-3 font-normal">
+                        {d.label}
+                      </th>
+                    ))}
+                    <th scope="col" className="py-1.5 font-normal">总分</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {plans.map((p) => {
+                    const isCurrent = p.id === currentPlanId;
+                    return (
+                      <tr
+                        key={p.id}
+                        className={isCurrent ? 'font-medium' : ''}
+                        aria-current={isCurrent ? 'true' : undefined}
+                      >
+                        <th scope="row" className="py-1.5 pr-3 text-left">
+                          <button
+                            type="button"
+                            // py-0.5：方案名按钮原高 20px，触屏热区不足 24px；
+                            // 表格行高同步加 4px 不破坏对齐
+                            className={`rounded-sm py-0.5 underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-hidden ${
+                              isCurrent ? 'text-foreground' : 'text-muted-foreground'
+                            }`}
+                            onClick={() => selectPlan(p.id)}
+                          >
+                            {p.label}
+                            {synthesizedPlanIds.has(p.id) && (
+                              <span className="ml-1 text-xs font-normal text-warning">（占位）</span>
+                            )}
+                            {isCurrent && <span className="sr-only">（当前查看）</span>}
+                          </button>
+                        </th>
+                        {DIMS.map((d) => {
+                          const mine = Number(p[d.field]);
+                          const best = Math.max(...plans.map((q) => Number(q[d.field])));
+                          return (
+                            <td key={d.key} className="py-1.5 pr-3 tabular-nums">
+                              {mine.toFixed(1)}
+                              {/* 该维最优且不止一个方案时标记：不是「第一名」，是「并列最好也有可能」 */}
+                              {mine === best && plans.length > 1 && (
+                                <span className="ml-1 text-success" title="这一维上并列最好">
+                                  ▲
+                                </span>
+                              )}
+                            </td>
+                          );
+                        })}
+                        <td className="py-1.5 tabular-nums">{Number(p.totalScore).toFixed(1)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </Panel>
         )}
 
         <Tabs value={String(currentPlanId ?? '')} onValueChange={(v) => selectPlan(Number(v))}>
@@ -642,9 +965,11 @@ function GroupingWorkbenchBody({ params }: { params: Promise<{ id: string }> }) 
                 <Panel
                   title={`小组分配（${shownGroups.length} 组）`}
                   hint={
-                    selected !== null
-                      ? `已选中 ${selectedLabel}：点目标组的「移至此处」完成移动，或再点它取消选中`
-                      : '把成员拖到另一组；也可以点选成员后点目标组的「移至此处」'
+                    swapOffer
+                      ? `点第 ${swapOffer.toGroup + 1} 组里的一名成员，与 ${memberLabelText(swapOffer.userId)} 交换`
+                      : selected !== null
+                        ? `已选中 ${selectedLabel}：点目标组的「移至此处」完成移动，或再点它取消选中`
+                        : '把成员拖到另一组；也可以点选成员后点目标组的「移至此处」'
                   }
                   actions={
                     <div className="flex items-center gap-2">
@@ -731,6 +1056,12 @@ function GroupingWorkbenchBody({ params }: { params: Promise<{ id: string }> }) 
                               onReceive={() => moveSelectedTo(gi)}
                               selected={selected}
                               onSelectMember={selectMember}
+                              swapTarget={
+                                swapOffer && swapOffer.toGroup === gi
+                                  ? memberLabelText(swapOffer.userId)
+                                  : null
+                              }
+                              onSwapWith={(uid) => void swapFlow(uid)}
                               registerRef={(el) => {
                                 // 用 Map 而不是数组：分组会随分页/移动增删，序号不能当索引
                                 if (el) groupRefs.current.set(gi, el);
@@ -751,8 +1082,8 @@ function GroupingWorkbenchBody({ params }: { params: Promise<{ id: string }> }) 
                   <Pager {...groupingPager.pagerProps} unit="组" />
                 </Panel>
 
-                {/* 右：得分面板 */}
-                <div className="space-y-4 lg:sticky lg:top-4 lg:self-start">
+                {/* 右：得分面板（页头高 56px：吸顶要压在它下面，否则遮住面包屑） */}
+                <div className="space-y-4 lg:sticky lg:top-16 lg:self-start">
                   <Panel
                     title="四维得分"
                     hint="拖动后即时刷新"
@@ -908,6 +1239,8 @@ function GroupTile({
   onReceive,
   selected,
   onSelectMember,
+  swapTarget,
+  onSwapWith,
   registerRef
 }: {
   index: number;
@@ -921,6 +1254,9 @@ function GroupTile({
   onReceive: () => void;
   selected: number | null;
   onSelectMember: (id: number | null) => void;
+  /** 正在「改用交换」且本组是目标组：这里是被移动成员的名字，点成员 = 与其对调 */
+  swapTarget: string | null;
+  onSwapWith: (uid: number) => void;
   /** 把卡片节点交给父级，移动成功后父级把焦点落到这里 */
   registerRef?: (el: HTMLDivElement | null) => void;
 }) {
@@ -990,6 +1326,19 @@ function GroupTile({
           )}
         </div>
       </div>
+      {/* 违规原因贴在出问题的卡片上（H3）：不只是页顶一条汇总，调组的人眼睛不用来回跑 */}
+      {myViolations.length > 0 && (
+        <ul className="mb-2 space-y-0.5 text-xs text-destructive">
+          {myViolations.map((v, i) => (
+            <li key={i}>{v.message}</li>
+          ))}
+        </ul>
+      )}
+      {swapTarget && (
+        <p className="mb-2 text-xs font-medium text-warning">
+          点一名成员，与 {swapTarget} 交换
+        </p>
+      )}
       <div className="flex flex-wrap gap-1.5">
         {members.map((uid) => (
           <MemberChip
@@ -997,7 +1346,16 @@ function GroupTile({
             userId={uid}
             member={memberMap.get(uid)}
             selected={selected === uid}
-            onSelect={() => onSelectMember(selected === uid ? null : uid)}
+            onSelect={() =>
+              // 交换模式下点成员不再是「选中」，而是「让这个人与被移动的成员对调」
+              swapTarget ? onSwapWith(uid) : onSelectMember(selected === uid ? null : uid)
+            }
+            ariaLabel={
+              swapTarget
+                ? `让 ${memberMap.get(uid)?.name ?? `用户 ${uid}`} 与 ${swapTarget} 交换`
+                : undefined
+            }
+            disabled={busy && swapTarget !== null}
           />
         ))}
       </div>
@@ -1031,17 +1389,25 @@ function MemberChip({
   userId,
   member,
   selected = false,
-  onSelect
+  onSelect,
+  ariaLabel,
+  disabled = false
 }: {
   userId: number;
   member: Member | undefined;
   selected?: boolean;
   onSelect?: () => void;
+  /** 覆盖可访问名：交换模式下按钮的含义变了，要按它实际会做的事来念 */
+  ariaLabel?: string;
+  disabled?: boolean;
 }) {
-  const { attributes, listeners, setNodeRef, isDragging } = useDraggable({ id: userId });
+  const { attributes, listeners, setNodeRef, isDragging } = useDraggable({ id: userId, disabled });
   // 名单信息缺失时仍渲染占位，避免整块预览被 return null 清空
   const { label, title } = chipLabel(userId, member);
   const who = member?.name ?? `用户 ${userId}`;
+  // 自评 ≥3 的最突出两项（技能摘要，H3）：悬停可见，读屏念得出来
+  const top = topSkills(member);
+  const fullTitle = top.length > 0 ? `${title} · 技能：${top.join('、')}` : title;
   return (
     <button
       ref={setNodeRef}
@@ -1049,17 +1415,25 @@ function MemberChip({
       {...attributes}
       type="button"
       onClick={onSelect}
+      disabled={disabled}
       // 选中态必须对读屏可见：只有一个背景色变化，屏幕阅读器完全感知不到
       // 「我已经点过一个成员了」。aria-pressed 是 toggle 按钮的标准语义；
       // 合并 dnd-kit 自带的「拖动中」pressed 值，别把它的语义覆盖掉。
       aria-pressed={selected || isDragging}
       // 文案要短：一页 24 组、上百个 chip，每个都念一长句会淹没成员姓名。
       // 未选中时直接用按钮文字作为可访问名（姓名 · 学号）。
-      aria-label={selected ? `${who}，已选中，再按一次取消选中` : undefined}
+      aria-label={ariaLabel ?? (selected ? `${who}，已选中，再按一次取消选中` : undefined)}
       className={chipClass({ dragging: isDragging, selected })}
-      title={title}
+      title={fullTitle}
     >
       {label}
+      {top.length > 0 && (
+        <span className="ml-1 text-muted-foreground">
+          {top.map((s) => (
+            <span key={s}>{s[0]}</span>
+          ))}
+        </span>
+      )}
     </button>
   );
 }
